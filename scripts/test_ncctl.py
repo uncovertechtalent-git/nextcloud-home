@@ -63,10 +63,14 @@ class Fake(BaseHTTPRequestHandler):
             return self._send(201, json.dumps({"ocs": {"data": {"id": 7, "message": json.loads(body)["message"]}}}).encode())
         if p.startswith("/ocs/v2.php/apps/spreed/api/v1/chat/abc"):
             return self._send(200, json.dumps({"ocs": {"data": [{"id": 1, "actorId": "agent", "timestamp": 1, "message": "hi"}]}}).encode())
-        if p == "/index.php/apps/deck/api/v1.0/boards":
+        if p == "/index.php/apps/deck/api/v1.0/boards" and self.command == "GET":
             return self._send(200, json.dumps([{"id": 1, "title": "House", "archived": False}]).encode())
         if p == "/index.php/apps/deck/api/v1.0/boards/1/stacks" and self.command == "GET":
             return self._send(200, json.dumps([{"id": 4, "title": "To do", "cards": [{"id": 9, "title": "x"}]}]).encode())
+        if p == "/index.php/apps/deck/api/v1.0/boards" and self.command == "POST":
+            return self._send(200, json.dumps({"id": 5, **json.loads(body)}).encode())
+        if p in ("/index.php/apps/deck/api/v1.0/boards/1/stacks", "/index.php/apps/deck/api/v1.0/boards/1/labels", "/index.php/apps/deck/api/v1.0/boards/1/acl") and self.command == "POST":
+            return self._send(200, json.dumps({"id": 6, **json.loads(body)}).encode())
         if p == "/index.php/apps/deck/api/v1.0/boards/1/stacks/4/cards":
             return self._send(200, json.dumps({"id": 10, **json.loads(body)}).encode())
         if p == "/index.php/apps/notes/api/v1/notes" and self.command == "GET":
@@ -164,6 +168,25 @@ class NcctlTest(unittest.TestCase):
         rc, out, _ = self.run_cli("deck", "card", "1", "4", "Do it", "because")
         d = json.loads(out)
         self.assertEqual((d["title"], d["description"], d["type"]), ("Do it", "because", "plain"))
+
+    def test_deck_card_by_stack_title(self):
+        rc, out, _ = self.run_cli("deck", "card", "1", "to DO", "By title")
+        self.assertEqual(rc, 0)
+        self.assertEqual(Fake.log[-1][1], "/index.php/apps/deck/api/v1.0/boards/1/stacks/4/cards")
+        rc, _, err = self.run_cli("deck", "card", "1", "nope", "x")
+        self.assertEqual(rc, 1)
+
+    def test_deck_admin_commands(self):
+        rc, out, _ = self.run_cli("deck", "board-create", "House", "#0082c9")
+        self.assertEqual(json.loads(Fake.log[0][2]), {"title": "House", "color": "0082c9"})
+        self.run_cli("deck", "stack-create", "1", "Inbox", "2")
+        self.assertEqual(json.loads(Fake.log[0][2]), {"title": "Inbox", "order": 2})
+        self.run_cli("deck", "label-create", "1", "infra", "#31CC7C")
+        self.assertEqual(json.loads(Fake.log[0][2]), {"title": "infra", "color": "31CC7C"})
+        self.run_cli("deck", "share", "1", "group", "house", "edit")
+        self.assertEqual(json.loads(Fake.log[0][2]), {"type": 1, "participant": "house", "permissionEdit": True, "permissionShare": False, "permissionManage": False})
+        rc, _, _ = self.run_cli("deck", "share", "1", "team", "x")
+        self.assertEqual(rc, 1)
 
     def test_notes(self):
         rc, out, _ = self.run_cli("notes", "add", "T", "body", "--category", "house")

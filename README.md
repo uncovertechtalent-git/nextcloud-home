@@ -263,7 +263,9 @@ ssh <host> '~/services/nextcloud/scripts/ncctl talk send <room token> "backup do
 ssh <host> '~/services/nextcloud/scripts/ncctl deck card 1 1 "Check the logs" "details"'
 ```
 
-The agent sees only what is shared with it: it cannot read other users' files, list users or create accounts. The APIs behind the commands are the documented WebDAV, OCS (Talk), Deck and Notes REST interfaces. Tests run against a fake server: `python3 -m unittest scripts/test_ncctl.py`.
+`scripts/house-board.py` sets up one shared Deck board for the house through `ncctl`: the board `House` owned by the agent, stacks Inbox, To do, Doing, Waiting and Done, five labels, shared with the group `house` (edit) and the group `admin` (manage). It looks things up by name and adds only what is missing, so it is safe to run again and rebuilds the board on a new instance. `--dry-run` prints what it would add. Edit the constants at the top to change the layout. Cards can be added from outside with `ncctl deck card <board> <stack id or title> <title> [description]`.
+
+The agent sees only what is shared with it: it cannot read other users' files, list users or create accounts. The APIs behind the commands are the documented WebDAV, OCS (Talk), Deck and Notes REST interfaces. Tests run against fake servers: `python3 -m unittest scripts/test_ncctl.py scripts/test_house_board.py`.
 
 ## Not done
 
