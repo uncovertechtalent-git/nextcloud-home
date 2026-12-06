@@ -248,6 +248,23 @@ Optional: log in through an OIDC provider with Nextcloud's `user_oidc` app. Writ
 
 Off again: `occ user_oidc:provider:delete <name>`, or disable the app. Accounts created through the provider stay and can no longer log in until a password is set for them.
 
+## Agent access
+
+A second account, `agent` (group `agents`, no admin rights, small quota), lets scripts and AI agents use Nextcloud as a user. Its app password sits in `secrets/agent_app_password` (mode 600) and never leaves the machine. Create the account and the password once with `occ user:add` and `occ user:auth-tokens:add`, and keep the value in that file; neither script below creates them.
+
+Both tools run on the machine that hosts the stack, next to the secret, and are used over ssh:
+
+- `scripts/ncctl`: named commands, Python standard library only. Files (`ls`, `get`, `put`, `mkdir`, `mv`, `rm`), Talk (`rooms`, `send`, `read`), Deck (`boards`, `stacks`, `card`), Notes (`list`, `get`, `add`), `whoami`, and `raw` as an escape hatch. `put` creates missing folders, remote paths with `..` are refused, `rm` refuses the root, and message or card text can come from standard input with `-`. Output is JSON (names, one per line, for `ls`); exit status 2 means the server answered with an error. `ncctl help` lists every command.
+- `scripts/nc-agent`: the original thin wrapper, `nc-agent METHOD PATH [curl options]`, for any API call the commands above do not cover. It hands the password to curl through a config stream.
+
+```sh
+ssh <host> '~/services/nextcloud/scripts/ncctl put - Reports/today.md' < today.md
+ssh <host> '~/services/nextcloud/scripts/ncctl talk send <room token> "backup done"'
+ssh <host> '~/services/nextcloud/scripts/ncctl deck card 1 1 "Check the logs" "details"'
+```
+
+The agent sees only what is shared with it: it cannot read other users' files, list users or create accounts. The APIs behind the commands are the documented WebDAV, OCS (Talk), Deck and Notes REST interfaces. Tests run against a fake server: `python3 -m unittest scripts/test_ncctl.py`.
+
 ## Not done
 
 - **TLS on the Nextcloud port itself.** The login travels in clear text on `http://<address>:<port>`. Use the name served by `lan-proxy/` (HTTPS) and keep the port off any network you do not trust.

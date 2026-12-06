@@ -16,6 +16,7 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -s bash backup/nextcloud-backup.sh
+          shellcheck -s bash scripts/nc-agent
           shellcheck -s sh scripts/*.sh lan-proxy/scripts/*.sh
       - name: compose file parses with a fresh .env and fresh secrets
         run: |
@@ -30,6 +31,8 @@ jobs:
           sudo install -m 644 pihole-pair/pihole-sync.env.example /etc/pihole-sync/sync.env
           systemd-analyze verify backup/nextcloud-backup.service backup/nextcloud-backup.timer \
             pihole-pair/pihole-sync.service pihole-pair/pihole-sync.timer
+      - name: ncctl tests
+        run: python3 -m unittest scripts/test_ncctl.py
       - name: pihole-pair tests
         run: python3 -m unittest pihole-pair/test_pihole_sync.py
       - name: lan-proxy builds, compose parses, Caddyfile and examples validate

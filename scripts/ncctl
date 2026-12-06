@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""ncctl: named commands for Nextcloud as the agent user (files, Talk, Deck, Notes).
+
+Standard library only. It runs on the machine that hosts the stack, next to
+secrets/agent_app_password, which it reads itself: the app password is never an
+argument, never printed, and never leaves that file except in the Authorization
+header of a request to NC_BASE.
+
+  ncctl whoami
+  ncctl ls [dir]                       files in a directory of the agent's files
+  ncctl get REMOTE [LOCAL|-]           download (default: stdout)
+  ncctl put LOCAL|- REMOTE             upload; missing parent folders are created
+  ncctl mkdir REMOTE
+  ncctl mv REMOTE NEWREMOTE
+  ncctl rm REMOTE
+  ncctl talk rooms
+  ncctl talk send TOKEN [MESSAGE|-]    message from the argument or stdin
+  ncctl talk read TOKEN [N]            the last N messages (default 20)
+  ncctl deck boards
+  ncctl deck stacks BOARD
+  ncctl deck card BOARD STACK TITLE [DESCRIPTION|-]
+  ncctl notes list
+  ncctl notes get ID
+  ncctl notes add TITLE [CONTENT|-] [--category NAME]
+  ncctl raw METHOD PATH [-H 'K: V'] [--data-binary @FILE|TEXT]   escape hatch
+
+Output is JSON for the API commands and one name per line for ls. Exit status:
+0 ok, 1 usage or local error, 2 the server answered with an error (its status
+and a short body go to stderr).
+
+Environment: NC_BASE (default http://127.0.0.1:8380), NC_USER (default agent),
+NC_PASSWORD_FILE (default ../secrets/agent_app_password next to this script).
+"""
+import base64
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BASE = os.environ.get("NC_BASE", "http://127.0.0.1:8380").rstrip("/")
+USER = os.environ.get("NC_USER", "agent")
+PASSWORD_FILE = os.environ.get("NC_PASSWORD_FILE", os.path.join(HERE, "..", "secrets", "agent_app_password"))
+ns = {"d": "DAV:"}
+
+
+class Fail(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def auth_header():
+    try:
+        with open(PASSWORD_FILE) as f:
+            secret = f.read().strip()
+    except OSError as e:
+        raise Fail("cannot read the app password file: %s" % e.strerror)
+    if not secret:
+        raise Fail("the app password file is empty")
+    return "Basic " + base64.b64encode(("%s:%s" % (USER, secret)).encode()).decode()
+
+
+def request(method, path, body=None, headers=None, ok=(200, 201, 204, 207)):
+    """One call. Returns (status, bytes). Raises Fail(code 2) on any other status."""
+    if not path.startswith("/"):
+        raise Fail("the path must start with /")
+    hdrs = {"Authorization": auth_header(), "OCS-APIRequest": "true", "Accept": "application/json"}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(BASE + path, data=body, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        data = e.read()
+        if e.code in ok:
+            return e.code, data
+        raise Fail("HTTP %d from %s %s: %s" % (e.code, method, path, data[:300].decode("utf-8", "replace")), 2)
+    except urllib.error.URLError as e:
+        raise Fail("cannot reach %s: %s" % (BASE, e.reason), 2)
+
+
+def api(method, path, payload=None, ok=(200, 201, 204)):
+    """JSON in, JSON out. Used for OCS, Deck and Notes."""
+    body, headers = None, {}
+    if payload is not None:
+        body = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    status, data = request(method, path, body, headers, ok)
+    if not data.strip():
+        return {"status": status}
+    try:
+        return json.loads(data)
+    except ValueError:
+        raise Fail("HTTP %d from %s %s did not answer JSON: %s" % (status, method, path, data[:200].decode("utf-8", "replace")), 2)
+
+
+def ocs_data(doc):
+    return doc.get("ocs", {}).get("data", doc)
+
+
+def emit(obj):
+    json.dump(obj, sys.stdout, indent=2, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
+# --- files (WebDAV) -------------------------------------------------------
+
+def dav_path(remote):
+    """/remote.php/dav/files/USER/<remote>, each segment percent-encoded, no .. allowed."""
+    parts = [p for p in remote.strip("/").split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise Fail("a remote path cannot contain . or .. segments")
+    root = "/remote.php/dav/files/" + urllib.parse.quote(USER)
+    return root + "".join("/" + urllib.parse.quote(p) for p in parts)
+
+
+def read_input(arg):
+    if arg == "-":
+        return sys.stdin.buffer.read()
+    return arg.encode()
+
+
+def cmd_ls(args):
+    remote = args[0] if args else "/"
+    status, data = request("PROPFIND", dav_path(remote), headers={"Depth": "1", "Accept": "application/xml"})
+    root = ET.fromstring(data)
+    base = urllib.parse.unquote(dav_path(remote)).rstrip("/")
+    for resp in root.findall("d:response", ns):
+        href = urllib.parse.unquote(resp.findtext("d:href", "", ns))
+        href = urllib.parse.urlparse(href).path.rstrip("/")
+        if href == base:
+            continue
+        name = href[len(base):].lstrip("/") if href.startswith(base) else href
+        is_dir = resp.find(".//d:resourcetype/d:collection", ns) is not None
+        print(name + ("/" if is_dir else ""))
+
+
+def cmd_get(args):
+    if not 1 <= len(args) <= 2:
+        raise Fail("usage: ncctl get REMOTE [LOCAL|-]")
+    _, data = request("GET", dav_path(args[0]), headers={"Accept": "*/*"})
+    if len(args) == 1 or args[1] == "-":
+        sys.stdout.buffer.write(data)
+    else:
+        with open(args[1], "wb") as f:
+            f.write(data)
+
+
+def mkdirs(remote):
+    """MKCOL each missing level; 405 means it exists."""
+    parts = [p for p in remote.strip("/").split("/") if p]
+    for i in range(1, len(parts) + 1):
+        request("MKCOL", dav_path("/".join(parts[:i])), ok=(200, 201, 405))
+
+
+def cmd_put(args):
+    if len(args) != 2:
+        raise Fail("usage: ncctl put LOCAL|- REMOTE")
+    src, remote = args
+    if src == "-":
+        data = sys.stdin.buffer.read()
+    else:
+        try:
+            with open(src, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            raise Fail("cannot read %s: %s" % (src, e.strerror))
+    parent = remote.strip("/").rsplit("/", 1)[0] if "/" in remote.strip("/") else ""
+    if parent:
+        mkdirs(parent)
+    status, _ = request("PUT", dav_path(remote), data, {"Accept": "*/*"})
+    emit({"put": remote, "bytes": len(data), "status": status})
+
+
+def cmd_mkdir(args):
+    if len(args) != 1:
+        raise Fail("usage: ncctl mkdir REMOTE")
+    mkdirs(args[0])
+    emit({"mkdir": args[0]})
+
+
+def cmd_mv(args):
+    if len(args) != 2:
+        raise Fail("usage: ncctl mv REMOTE NEWREMOTE")
+    dest = BASE + dav_path(args[1])
+    request("MOVE", dav_path(args[0]), headers={"Destination": dest, "Overwrite": "F"})
+    emit({"moved": args[0], "to": args[1]})
+
+
+def cmd_rm(args):
+    if len(args) != 1:
+        raise Fail("usage: ncctl rm REMOTE")
+    if not args[0].strip("/"):
+        raise Fail("refusing to delete the root of the agent's files")
+    request("DELETE", dav_path(args[0]))
+    emit({"deleted": args[0]})
+
+
+# --- Talk -----------------------------------------------------------------
+
+def cmd_talk(args):
+    if not args:
+        raise Fail("usage: ncctl talk rooms|send|read ...")
+    sub, rest = args[0], args[1:]
+    if sub == "rooms":
+        rooms = ocs_data(api("GET", "/ocs/v2.php/apps/spreed/api/v4/room?format=json"))
+        emit([{"token": r["token"], "name": r.get("displayName") or r.get("name"), "unread": r.get("unreadMessages", 0)} for r in rooms])
+    elif sub == "send":
+        if not 1 <= len(rest) <= 2:
+            raise Fail("usage: ncctl talk send TOKEN [MESSAGE|-]")
+        msg = read_input(rest[1] if len(rest) == 2 else "-").decode("utf-8")
+        if not msg.strip():
+            raise Fail("empty message")
+        emit(ocs_data(api("POST", "/ocs/v2.php/apps/spreed/api/v1/chat/%s?format=json" % urllib.parse.quote(rest[0]), {"message": msg})))
+    elif sub == "read":
+        if not 1 <= len(rest) <= 2:
+            raise Fail("usage: ncctl talk read TOKEN [N]")
+        n = int(rest[1]) if len(rest) == 2 else 20
+        doc = api("GET", "/ocs/v2.php/apps/spreed/api/v1/chat/%s?format=json&lookIntoFuture=0&limit=%d&setReadMarker=0" % (urllib.parse.quote(rest[0]), n), ok=(200, 304))
+        msgs = ocs_data(doc)
+        emit([{"id": m["id"], "actor": m.get("actorId"), "time": m.get("timestamp"), "message": m.get("message")} for m in msgs] if isinstance(msgs, list) else [])
+    else:
+        raise Fail("unknown talk command: " + sub)
+
+
+# --- Deck -----------------------------------------------------------------
+
+DECK = "/index.php/apps/deck/api/v1.0"
+
+
+def cmd_deck(args):
+    if not args:
+        raise Fail("usage: ncctl deck boards|stacks|card ...")
+    sub, rest = args[0], args[1:]
+    if sub == "boards":
+        emit([{"id": b["id"], "title": b["title"], "archived": b.get("archived", False)} for b in api("GET", DECK + "/boards")])
+    elif sub == "stacks":
+        if len(rest) != 1:
+            raise Fail("usage: ncctl deck stacks BOARD")
+        emit([{"id": s["id"], "title": s["title"], "cards": [{"id": c["id"], "title": c["title"]} for c in s.get("cards", [])]} for s in api("GET", "%s/boards/%d/stacks" % (DECK, int(rest[0])))])
+    elif sub == "card":
+        if not 3 <= len(rest) <= 4:
+            raise Fail("usage: ncctl deck card BOARD STACK TITLE [DESCRIPTION|-]")
+        desc = read_input(rest[3]).decode("utf-8") if len(rest) == 4 else ""
+        emit(api("POST", "%s/boards/%d/stacks/%d/cards" % (DECK, int(rest[0]), int(rest[1])), {"title": rest[2], "type": "plain", "order": 0, "description": desc}))
+    else:
+        raise Fail("unknown deck command: " + sub)
+
+
+# --- Notes ----------------------------------------------------------------
+
+NOTES = "/index.php/apps/notes/api/v1/notes"
+
+
+def cmd_notes(args):
+    if not args:
+        raise Fail("usage: ncctl notes list|get|add ...")
+    sub, rest = args[0], args[1:]
+    if sub == "list":
+        emit([{"id": n["id"], "title": n["title"], "category": n.get("category", "")} for n in api("GET", NOTES)])
+    elif sub == "get":
+        if len(rest) != 1:
+            raise Fail("usage: ncctl notes get ID")
+        emit(api("GET", "%s/%d" % (NOTES, int(rest[0]))))
+    elif sub == "add":
+        category = ""
+        if "--category" in rest:
+            i = rest.index("--category")
+            if i + 1 >= len(rest):
+                raise Fail("--category needs a name")
+            category = rest[i + 1]
+            rest = rest[:i] + rest[i + 2:]
+        if not 1 <= len(rest) <= 2:
+            raise Fail("usage: ncctl notes add TITLE [CONTENT|-] [--category NAME]")
+        content = read_input(rest[1]).decode("utf-8") if len(rest) == 2 else ""
+        emit(api("POST", NOTES, {"title": rest[0], "content": content, "category": category}))
+    else:
+        raise Fail("unknown notes command: " + sub)
+
+
+# --- misc -----------------------------------------------------------------
+
+def cmd_whoami(args):
+    d = ocs_data(api("GET", "/ocs/v2.php/cloud/user?format=json"))
+    quota = d.get("quota", {})
+    emit({"id": d.get("id"), "displayname": d.get("displayname"), "groups": d.get("groups", []), "quota_used": quota.get("used"), "quota_total": quota.get("total")})
+
+
+def cmd_raw(args):
+    if len(args) < 2:
+        raise Fail("usage: ncctl raw METHOD PATH [-H 'K: V'] [--data-binary @FILE|TEXT]")
+    method, path, rest = args[0].upper(), args[1], args[2:]
+    headers, body = {}, None
+    i = 0
+    while i < len(rest):
+        if rest[i] == "-H" and i + 1 < len(rest):
+            k, _, v = rest[i + 1].partition(":")
+            headers[k.strip()] = v.strip()
+            i += 2
+        elif rest[i] in ("--data-binary", "-d") and i + 1 < len(rest):
+            v = rest[i + 1]
+            if v.startswith("@"):
+                with open(v[1:], "rb") as f:
+                    body = f.read()
+            else:
+                body = v.encode()
+            i += 2
+        else:
+            raise Fail("raw supports -H and --data-binary only, got: " + rest[i])
+    _, data = request(method, path, body, headers, ok=tuple(range(200, 300)))
+    sys.stdout.buffer.write(data)
+    if data and not data.endswith(b"\n"):
+        sys.stdout.write("\n")
+
+
+COMMANDS = {"whoami": cmd_whoami, "ls": cmd_ls, "get": cmd_get, "put": cmd_put, "mkdir": cmd_mkdir, "mv": cmd_mv,
+            "rm": cmd_rm, "talk": cmd_talk, "deck": cmd_deck, "notes": cmd_notes, "raw": cmd_raw}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    fn = COMMANDS.get(argv[0])
+    if fn is None:
+        print("ncctl: unknown command %r (try: ncctl help)" % argv[0], file=sys.stderr)
+        return 1
+    try:
+        fn(argv[1:])
+    except Fail as e:
+        print("ncctl: %s" % e, file=sys.stderr)
+        return e.code
+    except ValueError as e:
+        print("ncctl: bad argument: %s" % e, file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
