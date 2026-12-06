@@ -1,0 +1,15 @@
+#!/bin/bash
+# nc-agent: call Nextcloud as the agent user. The app password stays in this stack's secrets folder and is
+# handed to curl through a config stream, so it is never an argument and never printed. Callers pass a
+# method and a path.
+#   nc-agent GET      '/ocs/v1.php/cloud/user?format=json'
+#   nc-agent PROPFIND /remote.php/dav/files/agent/ -H 'Depth: 1'
+#   nc-agent PUT      /remote.php/dav/files/agent/note.txt --data-binary @local-file
+set -eu
+STACK="$(cd "$(dirname "$0")/.." && pwd)"
+BASE="${NC_AGENT_BASE:-http://127.0.0.1:8380}"
+usage="usage: nc-agent METHOD PATH [curl options]"
+method=${1:?$usage}; rpath=${2:?$usage}; shift 2
+case "$rpath" in /*) ;; *) echo "the path must start with /" >&2; exit 64 ;; esac
+exec curl -sS -X "$method" -H 'OCS-APIRequest: true' \
+  --config <(printf 'user = "agent:%s"\n' "$(cat "$STACK/secrets/agent_app_password")") "$@" "$BASE$rpath"
