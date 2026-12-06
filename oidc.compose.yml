@@ -1,0 +1,12 @@
+# Optional: single sign-on through an OIDC provider (README.md, "Single sign-on").
+# Opt in from .env:
+#   COMPOSE_FILE=docker-compose.yml:oidc.compose.yml
+#   NC_OIDC_HOST=<the provider's host name>
+#
+# Nextcloud calls the provider's discovery, token and userinfo endpoints
+# itself. When the provider sits behind a reverse proxy on this machine and its
+# name does not resolve inside the container, this maps the name to the host.
+services:
+  app:
+    extra_hosts:
+      - "${NC_OIDC_HOST:?set NC_OIDC_HOST in .env}:host-gateway"

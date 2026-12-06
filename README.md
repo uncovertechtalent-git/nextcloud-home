@@ -229,6 +229,25 @@ On 2026-11-11 the newest backup was restored with these commands into a second i
 
 To get a single file back without a full restore, extract just that path from the archives (`tar -x --listed-incremental=/dev/null -f <archive> data/<user>/files/<path>`), newest archive that contains it last.
 
+## Single sign-on
+
+Optional: log in through an OIDC provider with Nextcloud's `user_oidc` app. Written for Authentik; the provider side (a scope `nextcloud` with two claims, the client, which groups may use it) lives with the provider. Local logins stay: the login form is kept next to the provider's button, for the break-glass admin and for app-password users.
+
+1. Provider: a confidential client with the redirect URI `https://<nextcloud name>/apps/user_oidc/code` and a scope `nextcloud` that sends
+   - `nextcloud_uid`: the Nextcloud user id. Unique uids are off and `user_oidc` logs a user into an existing account of that id ("soft auto provision", on by default), so existing accounts keep their files. The provider must never send the id of an account that stays local (here `admin` and `agent`); the Authentik mapping returns no claims for those, and the login fails.
+   - `nextcloud_groups`: Nextcloud group ids. Only groups matching `OIDC_GROUPS_REGEX` (default `^(admin|house|agents)$`) are added or removed on each login; every other group is left alone. A user in none of them cannot log in through the provider. With Authentik's group `admins` sent as `admin`, the provider decides who is a Nextcloud admin.
+2. If the provider's name does not resolve inside the container (a reverse proxy on this machine), opt in to `oidc.compose.yml` in `.env` (`COMPOSE_FILE`, `NC_OIDC_HOST`, see `.env.example`) and recreate the app container: `docker compose up -d --no-deps app`.
+3. Put the client secret in `secrets/oidc_client_secret` (mode 600), then run
+
+   ```sh
+   OIDC_DISCOVERY_URL=https://<provider>/application/o/nextcloud/.well-known/openid-configuration \
+   OIDC_SECRET_FILE=secrets/oidc_client_secret scripts/oidc-provider.sh
+   ```
+
+   It installs `user_oidc`, sets `allow_local_remote_servers` (Nextcloud refuses requests to private addresses otherwise; this relaxes that guard for every feature, acceptable on a LAN-only instance), and creates or updates the provider. The secret reaches `occ` as an environment variable passed by name, never on a command line.
+
+Off again: `occ user_oidc:provider:delete <name>`, or disable the app. Accounts created through the provider stay and can no longer log in until a password is set for them.
+
 ## Not done
 
 - **TLS on the Nextcloud port itself.** The login travels in clear text on `http://<address>:<port>`. Use the name served by `lan-proxy/` (HTTPS) and keep the port off any network you do not trust.
