@@ -18,7 +18,11 @@ header of a request to NC_BASE.
   ncctl talk read TOKEN [N]            the last N messages (default 20)
   ncctl deck boards
   ncctl deck stacks BOARD
-  ncctl deck card BOARD STACK TITLE [DESCRIPTION|-]
+  ncctl deck card BOARD STACK TITLE [DESCRIPTION|-]    STACK is an id or a title
+  ncctl deck board-create TITLE [COLOR]                COLOR is hex without #
+  ncctl deck stack-create BOARD TITLE [ORDER]
+  ncctl deck label-create BOARD TITLE COLOR
+  ncctl deck share BOARD user|group NAME [read|edit|manage]
   ncctl notes list
   ncctl notes get ID
   ncctl notes add TITLE [CONTENT|-] [--category NAME]
@@ -232,9 +236,23 @@ def cmd_talk(args):
 DECK = "/index.php/apps/deck/api/v1.0"
 
 
+def resolve_stack(board, stack):
+    """A stack argument is an id, or a title (case-insensitive) looked up on the board."""
+    if stack.isdigit():
+        return int(stack)
+    stacks = api("GET", "%s/boards/%d/stacks" % (DECK, board))
+    hits = [x["id"] for x in stacks if x["title"].lower() == stack.lower()]
+    if len(hits) != 1:
+        raise Fail("no single stack called %r on board %d (found %d)" % (stack, board, len(hits)))
+    return hits[0]
+
+
+PERMS = {"read": (False, False, False), "edit": (True, False, False), "manage": (True, True, True)}
+
+
 def cmd_deck(args):
     if not args:
-        raise Fail("usage: ncctl deck boards|stacks|card ...")
+        raise Fail("usage: ncctl deck boards|stacks|card|board-create|stack-create|label-create|share ...")
     sub, rest = args[0], args[1:]
     if sub == "boards":
         emit([{"id": b["id"], "title": b["title"], "archived": b.get("archived", False)} for b in api("GET", DECK + "/boards")])
@@ -245,8 +263,30 @@ def cmd_deck(args):
     elif sub == "card":
         if not 3 <= len(rest) <= 4:
             raise Fail("usage: ncctl deck card BOARD STACK TITLE [DESCRIPTION|-]")
+        board = int(rest[0])
+        stack = resolve_stack(board, rest[1])
         desc = read_input(rest[3]).decode("utf-8") if len(rest) == 4 else ""
-        emit(api("POST", "%s/boards/%d/stacks/%d/cards" % (DECK, int(rest[0]), int(rest[1])), {"title": rest[2], "type": "plain", "order": 0, "description": desc}))
+        emit(api("POST", "%s/boards/%d/stacks/%d/cards" % (DECK, board, stack), {"title": rest[2], "type": "plain", "order": 0, "description": desc}))
+    elif sub == "board-create":
+        if not 1 <= len(rest) <= 2:
+            raise Fail("usage: ncctl deck board-create TITLE [COLOR]")
+        emit(api("POST", DECK + "/boards", {"title": rest[0], "color": (rest[1] if len(rest) == 2 else "0082c9").lstrip("#")}))
+    elif sub == "stack-create":
+        if not 2 <= len(rest) <= 3:
+            raise Fail("usage: ncctl deck stack-create BOARD TITLE [ORDER]")
+        emit(api("POST", "%s/boards/%d/stacks" % (DECK, int(rest[0])), {"title": rest[1], "order": int(rest[2]) if len(rest) == 3 else 0}))
+    elif sub == "label-create":
+        if len(rest) != 3:
+            raise Fail("usage: ncctl deck label-create BOARD TITLE COLOR")
+        emit(api("POST", "%s/boards/%d/labels" % (DECK, int(rest[0])), {"title": rest[1], "color": rest[2].lstrip("#")}))
+    elif sub == "share":
+        if not 3 <= len(rest) <= 4 or rest[1] not in ("user", "group"):
+            raise Fail("usage: ncctl deck share BOARD user|group NAME [read|edit|manage]")
+        level = rest[3] if len(rest) == 4 else "edit"
+        if level not in PERMS:
+            raise Fail("permission must be read, edit or manage")
+        edit, share, manage = PERMS[level]
+        emit(api("POST", "%s/boards/%d/acl" % (DECK, int(rest[0])), {"type": 0 if rest[1] == "user" else 1, "participant": rest[2], "permissionEdit": edit, "permissionShare": share, "permissionManage": manage}))
     else:
         raise Fail("unknown deck command: " + sub)
 
