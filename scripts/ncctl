@@ -16,6 +16,10 @@ header of a request to NC_BASE.
   ncctl talk rooms
   ncctl talk send TOKEN [MESSAGE|-]    message from the argument or stdin
   ncctl talk read TOKEN [N]            the last N messages (default 20)
+  ncctl talk read TOKEN --after ID     only messages newer than ID (none: empty list, no waiting)
+  ncctl talk room-create NAME          a group conversation owned by the agent
+  ncctl talk invite TOKEN user|group NAME
+  ncctl talk members TOKEN
   ncctl deck boards
   ncctl deck stacks BOARD
   ncctl deck card BOARD STACK TITLE [DESCRIPTION|-]    STACK is an id or a title
@@ -208,7 +212,7 @@ def cmd_rm(args):
 
 def cmd_talk(args):
     if not args:
-        raise Fail("usage: ncctl talk rooms|send|read ...")
+        raise Fail("usage: ncctl talk rooms|send|read|room-create|invite|members ...")
     sub, rest = args[0], args[1:]
     if sub == "rooms":
         rooms = ocs_data(api("GET", "/ocs/v2.php/apps/spreed/api/v4/room?format=json"))
@@ -221,12 +225,38 @@ def cmd_talk(args):
             raise Fail("empty message")
         emit(ocs_data(api("POST", "/ocs/v2.php/apps/spreed/api/v1/chat/%s?format=json" % urllib.parse.quote(rest[0]), {"message": msg})))
     elif sub == "read":
+        after = None
+        if "--after" in rest:
+            i = rest.index("--after")
+            if i + 1 >= len(rest):
+                raise Fail("--after needs a message id")
+            after = int(rest[i + 1])
+            rest = rest[:i] + rest[i + 2:]
         if not 1 <= len(rest) <= 2:
-            raise Fail("usage: ncctl talk read TOKEN [N]")
-        n = int(rest[1]) if len(rest) == 2 else 20
-        doc = api("GET", "/ocs/v2.php/apps/spreed/api/v1/chat/%s?format=json&lookIntoFuture=0&limit=%d&setReadMarker=0" % (urllib.parse.quote(rest[0]), n), ok=(200, 304))
-        msgs = ocs_data(doc)
+            raise Fail("usage: ncctl talk read TOKEN [N] | TOKEN --after ID")
+        tok = urllib.parse.quote(rest[0])
+        if after is None:
+            n = int(rest[1]) if len(rest) == 2 else 20
+            q = "format=json&lookIntoFuture=0&limit=%d&setReadMarker=0" % n
+        else:
+            q = "format=json&lookIntoFuture=1&timeout=0&lastKnownMessageId=%d&setReadMarker=0" % after
+        status, data = request("GET", "/ocs/v2.php/apps/spreed/api/v1/chat/%s?%s" % (tok, q), ok=(200, 304))
+        msgs = ocs_data(json.loads(data)) if status == 200 and data.strip() else []
         emit([{"id": m["id"], "actor": m.get("actorId"), "time": m.get("timestamp"), "message": m.get("message")} for m in msgs] if isinstance(msgs, list) else [])
+    elif sub == "room-create":
+        if len(rest) != 1 or not rest[0].strip():
+            raise Fail("usage: ncctl talk room-create NAME")
+        r = ocs_data(api("POST", "/ocs/v2.php/apps/spreed/api/v4/room?format=json", {"roomType": 2, "roomName": rest[0]}))
+        emit({"token": r["token"], "name": r.get("displayName") or r.get("name")})
+    elif sub == "invite":
+        if len(rest) != 3 or rest[1] not in ("user", "group"):
+            raise Fail("usage: ncctl talk invite TOKEN user|group NAME")
+        emit(ocs_data(api("POST", "/ocs/v2.php/apps/spreed/api/v4/room/%s/participants?format=json" % urllib.parse.quote(rest[0]), {"newParticipant": rest[2], "source": "users" if rest[1] == "user" else "groups"})))
+    elif sub == "members":
+        if len(rest) != 1:
+            raise Fail("usage: ncctl talk members TOKEN")
+        ps = ocs_data(api("GET", "/ocs/v2.php/apps/spreed/api/v4/room/%s/participants?format=json" % urllib.parse.quote(rest[0])))
+        emit([{"id": p.get("actorId"), "type": p.get("actorType"), "name": p.get("displayName")} for p in ps])
     else:
         raise Fail("unknown talk command: " + sub)
 
