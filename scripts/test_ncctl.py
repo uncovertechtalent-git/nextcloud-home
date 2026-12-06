@@ -57,8 +57,16 @@ class Fake(BaseHTTPRequestHandler):
             return self._send(201 if self.command == "MOVE" else 204)
         if p.startswith("/ocs/v2.php/cloud/user"):
             return self._send(200, json.dumps({"ocs": {"data": {"id": "agent", "displayname": "House agent", "groups": ["agents"], "quota": {"used": 5, "total": 100}}}}).encode())
-        if p.startswith("/ocs/v2.php/apps/spreed/api/v4/room"):
+        if p.startswith("/ocs/v2.php/apps/spreed/api/v4/room") and self.command == "GET" and "participants" not in p:
             return self._send(200, json.dumps({"ocs": {"data": [{"token": "abc", "displayName": "Talk updates", "unreadMessages": 2}]}}).encode())
+        if p.startswith("/ocs/v2.php/apps/spreed/api/v4/room") and self.command == "POST" and p.endswith("participants?format=json"):
+            return self._send(200, json.dumps({"ocs": {"data": []}}).encode())
+        if p.startswith("/ocs/v2.php/apps/spreed/api/v4/room/abc/participants"):
+            return self._send(200, json.dumps({"ocs": {"data": [{"actorId": "agent", "actorType": "users", "displayName": "House agent"}]}}).encode())
+        if p.startswith("/ocs/v2.php/apps/spreed/api/v4/room") and self.command == "POST":
+            return self._send(201, json.dumps({"ocs": {"data": {"token": "new1", "displayName": json.loads(body)["roomName"], "type": json.loads(body)["roomType"]}}}).encode())
+        if "lookIntoFuture=1" in p and "lastKnownMessageId=9" in p:
+            return self._send(304, b"")
         if p.startswith("/ocs/v2.php/apps/spreed/api/v1/chat/abc") and self.command == "POST":
             return self._send(201, json.dumps({"ocs": {"data": {"id": 7, "message": json.loads(body)["message"]}}}).encode())
         if p.startswith("/ocs/v2.php/apps/spreed/api/v1/chat/abc"):
@@ -155,6 +163,22 @@ class NcctlTest(unittest.TestCase):
         rc, out, _ = self.run_cli("talk", "read", "abc", "5")
         self.assertIn("limit=5", Fake.log[0][1])
         self.assertIn("setReadMarker=0", Fake.log[0][1])
+
+    def test_talk_after_and_rooms(self):
+        rc, out, _ = self.run_cli("talk", "read", "abc", "--after", "9")
+        self.assertEqual((rc, json.loads(out)), (0, []))
+        self.assertIn("timeout=0", Fake.log[0][1])
+        rc, out, _ = self.run_cli("talk", "read", "abc", "--after", "3")
+        self.assertIn("lookIntoFuture=1", Fake.log[0][1])
+        rc, out, _ = self.run_cli("talk", "room-create", "House")
+        self.assertEqual(json.loads(out), {"token": "new1", "name": "House"})
+        self.assertEqual(json.loads(Fake.log[0][2]), {"roomType": 2, "roomName": "House"})
+        self.run_cli("talk", "invite", "abc", "group", "house")
+        self.assertEqual(json.loads(Fake.log[0][2]), {"newParticipant": "house", "source": "groups"})
+        rc, out, _ = self.run_cli("talk", "members", "abc")
+        self.assertEqual(json.loads(out)[0]["id"], "agent")
+        rc, _, _ = self.run_cli("talk", "invite", "abc", "team", "x")
+        self.assertEqual(rc, 1)
 
     def test_talk_empty_refused(self):
         rc, _, _ = self.run_cli("talk", "send", "abc", "-", stdin=b"  \n")
