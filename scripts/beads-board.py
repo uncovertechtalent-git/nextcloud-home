@@ -47,11 +47,6 @@ DELETE_LIMIT = (25, 0.2)    # (cards, share of the mirror's cards); --allow-mass
 PERMS = ncctl.PERMS
 
 
-def prefix(issue_id):
-    """beads ids are <prefix>-<hash>[.<n>...]; the prefix may itself contain hyphens."""
-    return issue_id.rsplit("-", 1)[0] if "-" in issue_id else None
-
-
 def card_issue_id(title, known):
     """The issue id of a mirror card, or None for a card the mirror does not own (its first word is no issue id in the input)."""
     if SEP not in title:
