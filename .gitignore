@@ -8,3 +8,8 @@ db/
 *.sql.gz
 config/
 sites/
+house-structure.json
+
+# Python writes these when the scripts load ncctl and when the tests run.
+__pycache__/
+*.pyc

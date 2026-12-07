@@ -1,0 +1,108 @@
+{
+  "groups": [
+    {
+      "id": "hr",
+      "display_name": "HR",
+      "members": [
+        "alice"
+      ]
+    }
+  ],
+  "group_folders": [
+    {
+      "name": "House",
+      "groups": {
+        "house": [
+          "read",
+          "write",
+          "share",
+          "delete"
+        ],
+        "admin": [
+          "read",
+          "write",
+          "share",
+          "delete"
+        ]
+      }
+    },
+    {
+      "name": "Company",
+      "groups": {
+        "admin": [
+          "read",
+          "write",
+          "share",
+          "delete"
+        ],
+        "hr": [
+          "read",
+          "write",
+          "share",
+          "delete"
+        ]
+      },
+      "dirs": [
+        "Training/Interviewing",
+        "Decks"
+      ]
+    },
+    {
+      "name": "Agents",
+      "groups": {
+        "admin": [
+          "read",
+          "write",
+          "share",
+          "delete"
+        ],
+        "agents": [
+          "read",
+          "write",
+          "delete"
+        ]
+      }
+    },
+    {
+      "name": "Migration",
+      "groups": {
+        "admin": [
+          "read",
+          "write",
+          "share",
+          "delete"
+        ]
+      }
+    }
+  ],
+  "agent_dirs": [
+    "Agents/in",
+    "Agents/out"
+  ],
+  "user_calendars": [
+    [
+      "alice",
+      "Company"
+    ]
+  ],
+  "user_addressbooks": [
+    [
+      "alice",
+      "Company"
+    ]
+  ],
+  "user_subscriptions": [
+    [
+      "alice",
+      "Holidays in Germany",
+      "https://www.thunderbird.net/media/caldata/autogen/GermanHolidays.ics"
+    ]
+  ],
+  "agent_calendar": {
+    "uri": "agents",
+    "name": "Agents",
+    "share_with": [
+      "admin"
+    ]
+  }
+}
