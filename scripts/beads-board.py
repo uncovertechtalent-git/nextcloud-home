@@ -10,8 +10,8 @@ is the JSON that `bd list --all --limit 0 --json` prints, from a file or stdin:
 Runs as the agent user through ncctl (same folder). The board belongs to the
 agent and is shared with the groups in SHARES only. Each issue becomes one card
 titled "<id> · <title>"; the script only ever touches cards whose title starts
-with an issue id carrying a prefix seen in the input (e.g. "vault-"), so cards a
-person adds by hand stay. Per run it creates missing cards, rewrites cards whose
+with an issue id that is in the input, so cards a person adds by hand stay. Feed
+it the full list (closed issues included), or it stops before deleting much. Per run it creates missing cards, rewrites cards whose
 text or labels changed, moves cards whose column changed, and deletes cards of
 issues that left the board (closed longer ago than --done-days, or gone).
 
@@ -52,14 +52,12 @@ def prefix(issue_id):
     return issue_id.rsplit("-", 1)[0] if "-" in issue_id else None
 
 
-def card_issue_id(title, prefixes):
-    """The issue id of a mirror card, or None for a card the mirror does not own."""
+def card_issue_id(title, known):
+    """The issue id of a mirror card, or None for a card the mirror does not own (its first word is no issue id in the input)."""
     if SEP not in title:
         return None
     token = title.split(SEP, 1)[0]
-    if " " in token or prefix(token) not in prefixes:
-        return None
-    return token
+    return token if token in known else None
 
 
 def load(source):
@@ -67,6 +65,8 @@ def load(source):
         raw = sys.stdin.read() if source == "-" else open(source, encoding="utf-8").read()
     except OSError as e:
         raise ncctl.Fail("cannot read %s: %s" % (source, e.strerror), 2)
+    except UnicodeDecodeError:
+        raise ncctl.Fail("%s is not UTF-8 text (want the output of bd list --json)" % source, 2)
     try:
         items = json.loads(raw)
     except ValueError as e:
@@ -199,13 +199,13 @@ def sync(items, dry, done_days, now=None, allow_mass_delete=False):
             if col == "Ready" and parent in want and want[parent][0] == "Blocked":
                 want[iid] = ("Blocked", issue)
                 changed = True
-    prefixes = {prefix(i["id"]) for i in items} - {None}
+    known = {i["id"] for i in items}
     have = {}  # issue id -> (stack title, card)
     if bid:
         for s in api("GET", "%s/boards/%d/stacks" % (deck, bid)):
             for c in s.get("cards") or []:
-                # Only cards with an id prefix from the input are the mirror's; anything else on the board stays.
-                cid = card_issue_id(c.get("title", ""), prefixes)
+                # Only cards titled with an issue id from the input are the mirror's; anything else on the board stays.
+                cid = card_issue_id(c.get("title", ""), known)
                 if cid:
                     if cid in have:  # a second card for the same issue: the mirror keeps one
                         _, extra = have[cid]
@@ -214,6 +214,11 @@ def sync(items, dry, done_days, now=None, allow_mass_delete=False):
                         if not dry:
                             api("DELETE", "%s/boards/%d/stacks/%d/cards/%d" % (deck, bid, extra["stackId"], extra["id"]))
                     have[cid] = (s["title"], dict(c, stackId=s["id"]))
+
+    gone = [iid for iid in have if iid not in want]
+    if not allow_mass_delete and len(gone) > max(DELETE_LIMIT[0], DELETE_LIMIT[1] * len(have)):
+        raise ncctl.Fail("this run would delete %d of %d mirror cards; was the input filtered? Feed bd list --all --limit 0 "
+                         "--json, or pass --allow-mass-delete. Nothing was changed" % (len(gone), len(have)), 2)
 
     def by_priority(entry):
         issue = entry[1][1]
@@ -270,10 +275,6 @@ def sync(items, dry, done_days, now=None, allow_mass_delete=False):
                     {"order": order, "stackId": stacks[col]})
         if not changed:
             counts["unchanged"] += 1
-    gone = sorted(iid for iid in have if iid not in want)
-    if not allow_mass_delete and len(gone) > max(DELETE_LIMIT[0], DELETE_LIMIT[1] * len(have)):
-        raise ncctl.Fail("this run would delete %d of %d mirror cards; was the input filtered? Feed bd list --all --limit 0 "
-                         "--json, or pass --allow-mass-delete" % (len(gone), len(have)), 2)
     for iid, (_, card) in sorted(have.items()):
         if iid not in want:
             counts["delete"] += 1

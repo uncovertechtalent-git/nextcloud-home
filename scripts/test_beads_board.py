@@ -186,14 +186,16 @@ class BeadsBoardTest(unittest.TestCase):
     def test_cards_not_from_the_mirror_stay(self):
         self.run_cli(ISSUES)
         ready = next(s for s, t in Deck.state["stacks"].items() if t == "Ready")
-        for cid, title in ((5001, "Call the plumber"), (5002, "abc-1 · looks like an id, other prefix")):
+        for cid, title in ((5001, "Call the plumber"), (5002, "abc-1 · looks like an id, other prefix"),
+                           (5004, "demo-Review · hand-made, known prefix")):
             Deck.state["cards"][cid] = {"id": cid, "stackId": ready, "title": title, "description": "", "order": 0,
                                         "owner": {"uid": "stefan"}, "labels": []}
-        rc, out, err = self.run_cli(ISSUES[:1])
+        rc, out, err = self.run_cli(ISSUES[:1] + [dict(i, status="closed", closed_at=iso(60)) for i in ISSUES[1:]])
         self.assertEqual(rc, 0, err)
         self.assertIn(5001, Deck.state["cards"])
         self.assertIn(5002, Deck.state["cards"])
-        self.assertEqual(sorted(self.columns()), ["Call the plumber", "abc-1", "demo-a1"])  # demo-a2 to a8 left the input
+        self.assertIn(5004, Deck.state["cards"])
+        self.assertEqual(sorted(self.columns()), ["Call the plumber", "abc-1", "demo-Review", "demo-a1"])  # demo-a2 to a8 left the input
 
     def test_hyphenated_prefix_is_recognised(self):
         issues = [{"id": "nextcloud-home-b1", "title": "Hyphen prefix", "status": "open", "priority": 2, "issue_type": "task"}]
@@ -237,11 +239,14 @@ class BeadsBoardTest(unittest.TestCase):
     def test_mass_delete_is_refused(self):
         many = [{"id": "demo-m%d" % n, "title": "t%d" % n, "status": "open", "priority": 2, "issue_type": "task"} for n in range(40)]
         self.run_cli(many)
-        rc, out, err = self.run_cli(many[:5])
+        Deck.state["log"] = []
+        filtered = [dict(m, title="renamed") for m in many[:5]]
+        rc, out, err = self.run_cli(filtered + [dict(m, status="closed", closed_at=iso(60)) for m in many[5:]])
         self.assertEqual(rc, 2)
         self.assertIn("would delete 35 of 40 mirror cards", err)
+        self.assertEqual(self.writes(), [])  # stopped before any write
         self.assertEqual(len(Deck.state["cards"]), 40)
-        rc, out, err = self.run_cli(many[:5], "--allow-mass-delete")
+        rc, out, err = self.run_cli(many[:5] + [dict(m, status="closed", closed_at=iso(60)) for m in many[5:]], "--allow-mass-delete")
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(Deck.state["cards"]), 5)
 
@@ -253,6 +258,9 @@ class BeadsBoardTest(unittest.TestCase):
         p = subprocess.run([sys.executable, "-I", SCRIPT, os.path.join(self.tmp.name, "missing.json")], capture_output=True, env=env, timeout=30)
         self.assertEqual(p.returncode, 2)
         self.assertIn("cannot read", p.stderr.decode())
+        p = subprocess.run([sys.executable, "-I", SCRIPT, "-"], input=b"\xff\xfe[]", capture_output=True, env=env, timeout=30)
+        self.assertEqual(p.returncode, 2)
+        self.assertNotIn("Traceback", p.stderr.decode())
 
     def test_bad_input_exits_2(self):
         env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.server.server_port, NC_PASSWORD_FILE=self.pw)
