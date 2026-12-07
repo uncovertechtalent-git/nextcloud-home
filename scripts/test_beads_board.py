@@ -69,6 +69,10 @@ class Deck(BaseHTTPRequestHandler):
                                     "order": body["order"], "owner": {"uid": "agent"}, "labels": []}
                 return self._send(st["cards"][cid])
             card = st["cards"].get(cid)
+            if card is not None and verb == "reorder":
+                # Like Deck 1.x: the card goes to the stack in the URL; a body stackId that differs is ignored.
+                card["stackId"] = sid
+                return self._send([c for c in st["cards"].values() if c["stackId"] == sid])
             if card is None or card["stackId"] != sid:
                 return self._send({"message": "card not in this stack"}, 400)
             if m == "DELETE":
@@ -79,8 +83,6 @@ class Deck(BaseHTTPRequestHandler):
                 card["labels"].append(body["labelId"])
             elif verb == "removeLabel":
                 card["labels"].remove(body["labelId"])
-            elif verb == "reorder":
-                card["stackId"] = body["stackId"]
             elif verb is None and m == "PUT":
                 assert body["owner"] == "agent" and body["type"] == "plain"
                 card.update(title=body["title"], description=body["description"])

@@ -266,7 +266,8 @@ def sync(items, dry, done_days, now=None, allow_mass_delete=False):
             counts["move"] += 1
             actions.append("move %s: %s -> %s" % (iid, current_col, col))
             if not dry:
-                api("PUT", "%s/boards/%d/stacks/%d/cards/%d/reorder" % (deck, bid, card["stackId"], card["id"]),
+                # Deck moves a card to the stack named in the URL; the stackId in the body alone does not move it.
+                api("PUT", "%s/boards/%d/stacks/%d/cards/%d/reorder" % (deck, bid, stacks[col], card["id"]),
                     {"order": order, "stackId": stacks[col]})
         if not changed:
             counts["unchanged"] += 1
