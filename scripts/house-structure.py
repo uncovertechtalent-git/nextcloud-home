@@ -73,13 +73,23 @@ def table_cells(text):
 
 
 def group_folders(dry, actions):
+    """Returns the mount points it created (or, in a dry run, would create)."""
+    created = []
     raw = json.loads(occ("groupfolders:list", "--output=json") or "[]")
     folders = list(raw.values()) if isinstance(raw, dict) else raw
-    by_name = {f.get("mountPoint") or f.get("mount_point"): f for f in folders}
+    by_name = {}
+    for f in folders:
+        # Fail closed on a shape this script does not know: a group read as missing would be
+        # granted again, and groupfolders:group replaces the permissions of an existing grant.
+        name = f.get("mountPoint") or f.get("mount_point") if isinstance(f, dict) else None
+        if not name or not isinstance(f.get("groups") or {}, dict):
+            raise ncctl.Fail("unexpected groupfolders:list shape (want mountPoint and a groups object): %s" % json.dumps(f)[:200], 2)
+        by_name[name] = f
     for name, groups in GROUP_FOLDERS:
         f = by_name.get(name)
         if f is None:
             actions.append("create group folder %s" % name)
+            created.append(name)
             if dry:
                 have, fid = {}, None
             else:
@@ -94,6 +104,7 @@ def group_folders(dry, actions):
             actions.append("give group %s %s on %s" % (g, "+".join(perms), name))
             if not dry:
                 occ("groupfolders:group", fid, g, *perms)
+    return created
 
 
 def user_collections(dry, actions):
@@ -115,13 +126,32 @@ def user_collections(dry, actions):
                 occ("dav:create-subscription", user, name, url)
 
 
-def agent_side(dry, actions):
+MOUNT_TYPE = ('<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns">'
+              '<d:prop><nc:mount-type/></d:prop></d:propfind>')
+
+
+def agent_sees_group_folder(top):
+    """True when the agent sees TOP as a group folder mount; False when it does not see TOP at all."""
+    status, data = ncctl.request("PROPFIND", ncctl.dav_path(top), MOUNT_TYPE.encode(),
+                                 {"Depth": "0", "Content-Type": "application/xml"}, ok=(207, 404))
+    if status == 404:
+        return False
+    if not re.search(r"<nc:mount-type>\s*group\s*</nc:mount-type>", data.decode("utf-8", "replace")):
+        raise ncctl.Fail("the agent's %s is not the group folder; move it away and check that the agent is in group agents" % top, 2)
+    return True
+
+
+def agent_side(dry, actions, pending_folders):
+    for top in sorted({d.strip("/").split("/")[0] for d in AGENT_DIRS}):
+        # Never let MKCOL make a private folder of the same name in the agent's home.
+        if not agent_sees_group_folder(top) and not (dry and top in pending_folders):
+            raise ncctl.Fail("the agent does not see the %s group folder; check its membership in group agents" % top, 2)
     for d in AGENT_DIRS:
         status, _ = ncctl.request("PROPFIND", ncctl.dav_path(d), headers={"Depth": "0"}, ok=(207, 404))
         if status == 404:
             actions.append("agent: make folder %s" % d)
             if not dry:
-                ncctl.mkdirs(d)
+                ncctl.request("MKCOL", ncctl.dav_path(d), ok=(201, 405))
     uri, display, groups = AGENT_CALENDAR
     path = "/remote.php/dav/calendars/%s/%s/" % (ncctl.USER, uri)
     status, _ = ncctl.request("PROPFIND", path, headers={"Depth": "0"}, ok=(207, 404))
@@ -151,9 +181,9 @@ def main(argv):
     dry = "--dry-run" in argv
     actions = []
     try:
-        group_folders(dry, actions)
+        created = group_folders(dry, actions)
         user_collections(dry, actions)
-        agent_side(dry, actions)
+        agent_side(dry, actions, created)
     except ncctl.Fail as e:
         for a in actions:
             print(("would " if dry else "did ") + a)
