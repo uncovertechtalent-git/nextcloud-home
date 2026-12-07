@@ -40,6 +40,7 @@ ncctl = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ncctl)
 
 PERMISSIONS = ("read", "write", "share", "delete")
+OIDC_GROUPS_REGEX = "^(admin|house|agents)$"
 SECTIONS = ("groups", "group_folders", "agent_dirs", "user_calendars", "user_addressbooks",
             "user_subscriptions", "agent_calendar")
 
@@ -78,8 +79,11 @@ def load_config():
         need(isinstance(g, dict) and not set(g) - {"id", "display_name", "members"} and text(g.get("id"))
              and text(g.get("display_name", g.get("id"))) and texts(g.get("members", [])),
              "each group needs id, and may have display_name and members")
-        # Admin rights come from the identity provider or a person, never from this file.
-        need(g["id"] != "admin", "the group admin is not managed here")
+        # Single sign-on rewrites the members of the groups it syncs at every login, and admin rights
+        # never come from this file. OIDC_GROUPS_REGEX is the setting of oidc-provider.sh.
+        synced = os.environ.get("OIDC_GROUPS_REGEX") or OIDC_GROUPS_REGEX
+        need(g["id"] != "admin" and not re.search(synced, g["id"]),
+             "the group %s is not managed here (admin, or synced by single sign-on: %s)" % (g["id"], synced))
     for f in cfg["group_folders"]:
         need(isinstance(f, dict) and not set(f) - {"name", "groups", "dirs"} and relative(f.get("name"))
              and isinstance(f.get("groups"), dict) and f["groups"],
@@ -98,11 +102,11 @@ def load_config():
     return cfg
 
 
-def run(what, cmd):
+def run(what, cmd, timeout=120):
     try:
-        p = subprocess.run(cmd, cwd=STACK, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        p = subprocess.run(cmd, cwd=STACK, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise ncctl.Fail("%s timed out after 120 s" % what, 2)
+        raise ncctl.Fail("%s timed out after %d s" % (what, timeout), 2)
     except OSError as e:
         raise ncctl.Fail("%s could not start: %s" % (what, e), 2)
     if p.returncode != 0:
@@ -115,7 +119,8 @@ def web_user(env, default):
 
 
 def occ(*args):
-    return run("occ " + " ".join(args), web_user("NC_OCC", ["php", "occ"]) + list(args))
+    timeout = 3600 if args[0] == "groupfolders:scan" else 120  # a scan grows with the number of files
+    return run("occ " + " ".join(args), web_user("NC_OCC", ["php", "occ"]) + list(args), timeout)
 
 
 def as_web_user(*args):
@@ -173,8 +178,8 @@ def group_folders(cfg, dry, actions):
         # Fail closed on a shape this script does not know: a group read as missing would be
         # granted again, and groupfolders:group replaces the permissions of an existing grant.
         name = f.get("mountPoint") or f.get("mount_point") if isinstance(f, dict) else None
-        if not name or not isinstance(f.get("groups") or {}, dict):
-            raise ncctl.Fail("unexpected groupfolders:list shape (want mountPoint and a groups object): %s" % json.dumps(f)[:200], 2)
+        if not name or not str(f.get("id")).isdigit() or not isinstance(f.get("groups") or {}, dict):
+            raise ncctl.Fail("unexpected groupfolders:list shape (want id, mountPoint and a groups object): %s" % json.dumps(f)[:200], 2)
         by_name[name] = f
     datadir = None
     for spec in cfg["group_folders"]:
@@ -226,7 +231,8 @@ def folder_dirs(name, fid, datadir, dirs, dry, actions):
         if not dry:
             as_web_user("mkdir", "-p", "%s/%s" % (root, d))
         actions.append("make folder %s/%s" % (name, d))
-    if missing and not dry:
+    # Scan on every run: a folder made by a run whose scan failed is on disk and still unknown to Nextcloud.
+    if not dry:
         occ("groupfolders:scan", fid)
 
 

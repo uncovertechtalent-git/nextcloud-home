@@ -313,6 +313,15 @@ class HouseStructure(unittest.TestCase):
         self.assertTrue(os.path.isdir(self.storage(1, "A b/c")))
         self.assertEqual([a for a in self.occ_now()["log"] if a[0] == "groupfolders:scan"], [["groupfolders:scan", "1"]])
 
+    def test_scans_again_when_every_dir_is_on_disk(self):
+        self.existing_company()
+        os.makedirs(self.storage(1, "Decks"))
+        os.makedirs(self.storage(1, "A b/c"))
+        rc, out, err = self.run_cli(config=self.only_dirs())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip(), "nothing to do")
+        self.assertIn(["groupfolders:scan", "1"], self.occ_now()["log"])
+
     def test_dry_run_makes_no_dirs(self):
         self.existing_company()
         rc, out, err = self.run_cli("--dry-run", config=self.only_dirs())
@@ -346,6 +355,8 @@ class HouseStructure(unittest.TestCase):
                {"agent_dirs": ["Agents"]},
                {"user_calendars": [["alice"]]},
                {"groups": [{"id": "-x"}]},
+               {"groups": [{"id": "house", "members": ["alice"]}]},
+               {"groups": [{"id": "agents"}]},
                []]
         for cfg in bad:
             self.empty()
