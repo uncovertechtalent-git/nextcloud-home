@@ -105,6 +105,8 @@ ISSUES = [
     {"id": "demo-a6", "title": "Closed lately", "status": "closed", "priority": 2, "issue_type": "task", "closed_at": iso(2)},
     {"id": "demo-a7", "title": "Closed long ago", "status": "closed", "priority": 2, "issue_type": "task", "closed_at": iso(40)},
     {"id": "demo-a8", "title": "Epic", "status": "open", "priority": 1, "issue_type": "epic", "notes": "n" * 9000},
+    {"id": "demo-a2.1", "title": "Child of blocked a2", "status": "open", "priority": 2, "issue_type": "task", "parent": "demo-a2",
+     "dependencies": [{"issue_id": "demo-a2.1", "depends_on_id": "demo-a2", "type": "parent-child"}]},
 ]
 
 
@@ -146,14 +148,15 @@ class BeadsBoardTest(unittest.TestCase):
         rc, out, err = self.run_cli(ISSUES, "--dry-run")
         self.assertEqual(rc, 0, err)
         self.assertIn("would create board Beads", out)
-        self.assertIn("create 7", out)
+        self.assertIn("create 8", out)
         self.assertEqual(self.writes(), [])
 
     def test_columns_labels_and_idempotence(self):
         rc, out, err = self.run_cli(ISSUES)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.columns(), {"demo-a1": "Ready", "demo-a2": "Blocked", "demo-a3": "Ready", "demo-a4": "In progress",
-                                          "demo-a5": "Deferred", "demo-a6": "Done", "demo-a8": "Ready"})
+                                          "demo-a5": "Deferred", "demo-a6": "Done", "demo-a8": "Ready",
+                                          "demo-a2.1": "Blocked"})
         self.assertEqual(list(Deck.state["stacks"].values()), ["Ready", "In progress", "Blocked", "Deferred", "Done"])
         self.assertEqual(Deck.state["acl"], [(1, "admin")])
         labels = Deck.state["labels"]
@@ -163,7 +166,7 @@ class BeadsBoardTest(unittest.TestCase):
         Deck.state["log"] = []
         rc, out, err = self.run_cli(ISSUES)
         self.assertEqual(rc, 0, err)
-        self.assertIn("create 0, update 0, move 0, delete 0, unchanged 7", out)
+        self.assertIn("create 0, update 0, relabel 0, move 0, delete 0, unchanged 8", out)
         self.assertEqual(self.writes(), [])
 
     def test_changes_move_update_relabel_and_delete(self):
@@ -175,7 +178,7 @@ class BeadsBoardTest(unittest.TestCase):
         rc, out, err = self.run_cli(changed)
         self.assertEqual(rc, 0, err)
         cols = self.columns()
-        self.assertEqual((cols["demo-a1"], cols["demo-a2"]), ("Done", "Ready"))
+        self.assertEqual((cols["demo-a1"], cols["demo-a2"], cols["demo-a2.1"]), ("Done", "Ready", "Ready"))
         self.assertNotIn("demo-a6", cols)
         self.assertEqual(self.card("demo-a4")["title"], "demo-a4 · Working, renamed")
         self.assertEqual(sorted(Deck.state["labels"][l] for l in self.card("demo-a4")["labels"]), ["P1", "bug"])
@@ -191,6 +194,65 @@ class BeadsBoardTest(unittest.TestCase):
         self.assertIn(5001, Deck.state["cards"])
         self.assertIn(5002, Deck.state["cards"])
         self.assertEqual(sorted(self.columns()), ["Call the plumber", "abc-1", "demo-a1"])  # demo-a2 to a8 left the input
+
+    def test_hyphenated_prefix_is_recognised(self):
+        issues = [{"id": "nextcloud-home-b1", "title": "Hyphen prefix", "status": "open", "priority": 2, "issue_type": "task"}]
+        self.run_cli(issues)
+        rc, out, err = self.run_cli(issues)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("create 0", out)
+        self.assertEqual(len(Deck.state["cards"]), 1)
+
+    def test_duplicate_card_is_removed(self):
+        self.run_cli(ISSUES)
+        ready = next(s for s, t in Deck.state["stacks"].items() if t == "Ready")
+        Deck.state["cards"][5003] = {"id": 5003, "stackId": ready, "title": "demo-a1 · Ready task", "description": "",
+                                     "order": 0, "owner": {"uid": "agent"}, "labels": []}
+        rc, out, err = self.run_cli(ISSUES)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("delete duplicate card", out)
+        self.assertEqual(sum(1 for c in Deck.state["cards"].values() if c["title"].startswith("demo-a1 · ")), 1)
+
+    def test_dry_run_against_existing_board_writes_nothing(self):
+        self.run_cli(ISSUES)
+        changed = [dict(i) for i in ISSUES]
+        changed[0].update(status="in_progress")
+        Deck.state["log"] = []
+        rc, out, err = self.run_cli(changed, "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would move demo-a1: Ready -> In progress", out)
+        self.assertEqual(self.writes(), [])
+
+    def test_unknown_status_long_title_and_label_only_change(self):
+        issues = [dict(ISSUES[0], title="x" * 400), {"id": "demo-u1", "title": "Odd", "status": "pinned", "priority": 2}]
+        rc, out, err = self.run_cli(issues)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("unknown status 1", out)
+        self.assertEqual(len(self.card("demo-a1")["title"]), 255)
+        self.assertNotIn("demo-u1", self.columns())
+        relabel = [dict(issues[0], issue_type="bug")]
+        rc, out, err = self.run_cli(relabel)
+        self.assertIn("relabel 1", out)
+
+    def test_mass_delete_is_refused(self):
+        many = [{"id": "demo-m%d" % n, "title": "t%d" % n, "status": "open", "priority": 2, "issue_type": "task"} for n in range(40)]
+        self.run_cli(many)
+        rc, out, err = self.run_cli(many[:5])
+        self.assertEqual(rc, 2)
+        self.assertIn("would delete 35 of 40 mirror cards", err)
+        self.assertEqual(len(Deck.state["cards"]), 40)
+        rc, out, err = self.run_cli(many[:5], "--allow-mass-delete")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(Deck.state["cards"]), 5)
+
+    def test_bad_options_and_missing_file(self):
+        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.server.server_port, NC_PASSWORD_FILE=self.pw)
+        p = subprocess.run([sys.executable, "-I", SCRIPT, "-", "--done-days=soon"], input=b"[]", capture_output=True, env=env, timeout=30)
+        self.assertEqual(p.returncode, 64)
+        self.assertNotIn("Traceback", p.stderr.decode())
+        p = subprocess.run([sys.executable, "-I", SCRIPT, os.path.join(self.tmp.name, "missing.json")], capture_output=True, env=env, timeout=30)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("cannot read", p.stderr.decode())
 
     def test_bad_input_exits_2(self):
         env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.server.server_port, NC_PASSWORD_FILE=self.pw)

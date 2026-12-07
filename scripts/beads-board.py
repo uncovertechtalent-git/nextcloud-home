@@ -16,7 +16,7 @@ text or labels changed, moves cards whose column changed, and deletes cards of
 issues that left the board (closed longer ago than --done-days, or gone).
 
 Columns: Ready (open, nothing open blocking it), In progress, Blocked (open with
-an open "blocks" dependency), Deferred, Done (closed in the last --done-days
+an open "blocks" dependency, or under a blocked parent), Deferred, Done (closed in the last --done-days
 days, default 14). Labels: priority (P0 to P4) and issue type. The issue's own
 labels, its parent and its dates are written into the card text.
 """
@@ -25,7 +25,6 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,13 +39,34 @@ PRIORITY_COLORS = {0: "e9322d", 1: "f58b0a", 2: "f1db50", 3: "31cc7c", 4: "99999
 TYPE_COLORS = {"epic": "6f5b9a", "feature": "317ccc", "task": "0082c9", "bug": "ff7a66", "chore": "999999"}
 SHARES = [("group", "admin", "manage")]
 SEP = " · "
-ID_PATTERN = re.compile(r"^([a-z][a-z0-9]*-[a-z0-9]+(?:\.[0-9]+)*)" + re.escape(SEP))
 TEXT_LIMIT = 6000
+TITLE_LIMIT = 255           # Deck refuses longer card titles
+KNOWN_STATUS = {"open", "in_progress", "blocked", "deferred", "closed"}
+# Stop instead of deleting more than this many mirror cards in one run (a filtered bd list would empty Done).
+DELETE_LIMIT = (25, 0.2)    # (cards, share of the mirror's cards); --allow-mass-delete overrides
 PERMS = ncctl.PERMS
 
 
+def prefix(issue_id):
+    """beads ids are <prefix>-<hash>[.<n>...]; the prefix may itself contain hyphens."""
+    return issue_id.rsplit("-", 1)[0] if "-" in issue_id else None
+
+
+def card_issue_id(title, prefixes):
+    """The issue id of a mirror card, or None for a card the mirror does not own."""
+    if SEP not in title:
+        return None
+    token = title.split(SEP, 1)[0]
+    if " " in token or prefix(token) not in prefixes:
+        return None
+    return token
+
+
 def load(source):
-    raw = sys.stdin.read() if source == "-" else open(source, encoding="utf-8").read()
+    try:
+        raw = sys.stdin.read() if source == "-" else open(source, encoding="utf-8").read()
+    except OSError as e:
+        raise ncctl.Fail("cannot read %s: %s" % (source, e.strerror), 2)
     try:
         items = json.loads(raw)
     except ValueError as e:
@@ -74,6 +94,8 @@ def column(issue, open_ids, now, done_days):
         return "In progress"
     if status == "deferred":
         return "Deferred"
+    if status not in KNOWN_STATUS:
+        return "?"
     blockers = [d.get("depends_on_id") for d in issue.get("dependencies") or []
                 if d.get("type") == "blocks" and d.get("issue_id", issue["id"]) == issue["id"]]
     if status == "blocked" or any(b in open_ids for b in blockers):
@@ -153,39 +175,52 @@ def ensure_board(dry, actions):
     return bid, stacks, labels
 
 
-def sync(items, dry, done_days, now=None):
+def sync(items, dry, done_days, now=None, allow_mass_delete=False):
     api, deck = ncctl.api, ncctl.DECK
     now = now or datetime.datetime.now(datetime.timezone.utc)
-    actions, counts = [], {"create": 0, "update": 0, "move": 0, "delete": 0, "unchanged": 0}
+    actions, counts = [], {"create": 0, "update": 0, "relabel": 0, "move": 0, "delete": 0, "unchanged": 0, "unknown status": 0}
     bid, stacks, labels = ensure_board(dry, actions)
     open_ids = {i["id"] for i in items if i.get("status") != "closed"}
     want = {}
     for issue in items:
         col = column(issue, open_ids, now, done_days)
-        if col:
+        if col == "?":
+            counts["unknown status"] += 1
+            actions.append("skip %s: unknown status %r" % (issue["id"], issue.get("status")))
+        elif col:
             want[issue["id"]] = (col, issue)
-    prefixes = {i["id"].split("-", 1)[0] for i in items}
+    # As bd does: an open issue whose parent is blocked is blocked too, down the whole tree.
+    changed = True
+    while changed:
+        changed = False
+        for iid, (col, issue) in want.items():
+            parent = issue.get("parent") or next((d.get("depends_on_id") for d in issue.get("dependencies") or []
+                                                  if d.get("type") == "parent-child"), None)
+            if col == "Ready" and parent in want and want[parent][0] == "Blocked":
+                want[iid] = ("Blocked", issue)
+                changed = True
+    prefixes = {prefix(i["id"]) for i in items} - {None}
     have = {}  # issue id -> (stack title, card)
     if bid:
         for s in api("GET", "%s/boards/%d/stacks" % (deck, bid)):
             for c in s.get("cards") or []:
-                m = ID_PATTERN.match(c.get("title", ""))
                 # Only cards with an id prefix from the input are the mirror's; anything else on the board stays.
-                if m and m.group(1).split("-", 1)[0] in prefixes:
-                    if m.group(1) in have:  # a second card for the same issue: the mirror keeps one
-                        _, extra = have[m.group(1)]
+                cid = card_issue_id(c.get("title", ""), prefixes)
+                if cid:
+                    if cid in have:  # a second card for the same issue: the mirror keeps one
+                        _, extra = have[cid]
                         actions.append("delete duplicate card %s" % extra["title"][:60])
                         counts["delete"] += 1
                         if not dry:
                             api("DELETE", "%s/boards/%d/stacks/%d/cards/%d" % (deck, bid, extra["stackId"], extra["id"]))
-                    have[m.group(1)] = (s["title"], dict(c, stackId=s["id"]))
+                    have[cid] = (s["title"], dict(c, stackId=s["id"]))
 
     def by_priority(entry):
         issue = entry[1][1]
         return (issue.get("priority") if isinstance(issue.get("priority"), int) else 9, issue["id"])
 
     for order, (iid, (col, issue)) in enumerate(sorted(want.items(), key=by_priority)):
-        title = "%s%s%s" % (iid, SEP, issue["title"].strip()[:240])
+        title = ("%s%s%s" % (iid, SEP, " ".join(issue["title"].split())))[:TITLE_LIMIT]
         text = card_text(issue)
         lab = wanted_labels(issue)
         if iid not in have:
@@ -211,18 +246,21 @@ def sync(items, dry, done_days, now=None):
                      "duedate": card.get("duedate")})
         have_labels = {l.get("title"): l.get("id") for l in card.get("labels") or []}
         managed = {"P%d" % p for p in PRIORITY_COLORS} | set(TYPE_COLORS)
+        relabelled = False
         for l in lab:
             if l not in have_labels:
-                changed = True
+                changed = relabelled = True
                 actions.append("label %s %s" % (iid, l))
                 if not dry:
                     api("PUT", "%s/boards/%d/stacks/%d/cards/%d/assignLabel" % (deck, bid, card["stackId"], card["id"]), {"labelId": labels[l]})
         for l, lid in have_labels.items():
             if l in managed and l not in lab:
-                changed = True
+                changed = relabelled = True
                 actions.append("unlabel %s %s" % (iid, l))
                 if not dry:
                     api("PUT", "%s/boards/%d/stacks/%d/cards/%d/removeLabel" % (deck, bid, card["stackId"], card["id"]), {"labelId": lid})
+        if relabelled:
+            counts["relabel"] += 1
         if current_col != col:
             changed = True
             counts["move"] += 1
@@ -232,6 +270,10 @@ def sync(items, dry, done_days, now=None):
                     {"order": order, "stackId": stacks[col]})
         if not changed:
             counts["unchanged"] += 1
+    gone = sorted(iid for iid in have if iid not in want)
+    if not allow_mass_delete and len(gone) > max(DELETE_LIMIT[0], DELETE_LIMIT[1] * len(have)):
+        raise ncctl.Fail("this run would delete %d of %d mirror cards; was the input filtered? Feed bd list --all --limit 0 "
+                         "--json, or pass --allow-mass-delete" % (len(gone), len(have)), 2)
     for iid, (_, card) in sorted(have.items()):
         if iid not in want:
             counts["delete"] += 1
@@ -245,16 +287,26 @@ def main(argv):
     args = [a for a in argv if not a.startswith("--")]
     dry = "--dry-run" in argv
     verbose = "--verbose" in argv
+    usage = "usage: beads-board.py FILE|- [--dry-run] [--verbose] [--done-days=N] [--allow-mass-delete]"
     done_days = 14
     for a in argv:
         if a.startswith("--done-days="):
-            done_days = int(a.split("=", 1)[1])
+            try:
+                done_days = int(a.split("=", 1)[1])
+            except ValueError:
+                done_days = -1
+            if done_days < 0:
+                print("--done-days wants a whole number of days, 0 or more\n" + usage, file=sys.stderr)
+                return 64
+        elif a.startswith("--") and a not in ("--dry-run", "--verbose", "--allow-mass-delete"):
+            print("unknown option %s\n%s" % (a, usage), file=sys.stderr)
+            return 64
     if len(args) != 1:
-        print("usage: beads-board.py FILE|- [--dry-run] [--verbose] [--done-days=N]", file=sys.stderr)
+        print(usage, file=sys.stderr)
         return 64
     try:
         items = load(args[0])
-        bid, actions, counts = sync(items, dry, done_days)
+        bid, actions, counts = sync(items, dry, done_days, allow_mass_delete="--allow-mass-delete" in argv)
     except ncctl.Fail as e:
         print("beads-board: %s" % e, file=sys.stderr)
         return e.code
