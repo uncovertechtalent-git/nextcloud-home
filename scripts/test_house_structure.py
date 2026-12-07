@@ -5,20 +5,23 @@ No network, no Nextcloud, no docker needed. The fake occ prints the table header
 order of Nextcloud 35 (copied from the host on 2026-12-07); display names differ from URIs so
 a test fails when the script reads the wrong column.
 """
+import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "house-structure.py")
 
 FAKE_OCC = r'''
-import json, sys
+import json, os, sys
 path, args = sys.argv[1], sys.argv[2:]
 st = json.load(open(path))
 st.setdefault("log", []).append(args)
@@ -27,7 +30,19 @@ def table(header, rows):
     out = ["+---+", "| " + " | ".join(header) + " |", "+---+"]
     out += ["| " + " | ".join(r) + " |" for r in rows]
     print("\n".join(out + ["+---+"]))
-if cmd == "groupfolders:list":
+if cmd == "group:list":
+    print(json.dumps(st.setdefault("groups", {"admin": ["admin"], "house": ["alice"], "agents": ["agent"]})))
+elif cmd == "group:add":
+    st["groups"][args[-1]] = []
+    st.setdefault("display", {})[args[-1]] = args[2]
+elif cmd == "group:adduser":
+    st["groups"][args[1]].append(args[2])
+elif cmd == "config:system:get":
+    print(st["datadir"])
+elif cmd == "groupfolders:scan":
+    if not st.get("no_storage"):
+        os.makedirs("%s/__groupfolders/%s/files" % (st["datadir"], args[1]), exist_ok=True)
+elif cmd == "groupfolders:list":
     if st.get("groups_as_list"):
         print(json.dumps([{"id": i, "mountPoint": f["name"], "groups": [{"group": g} for g in f["groups"]]}
                           for i, f in enumerate(st["folders"], 1)]))
@@ -43,13 +58,13 @@ elif cmd == "groupfolders:group":
         st["folders"][int(args[1]) - 1]["groups"][args[2]] = args[3:]
 elif cmd == "dav:list-calendars":
     table(["URI", "Displayname", "Owner principal", "Owner displayname", "Writable"],
-          [[u, d, "principals/users/stefan", "Stefan", "x"] for u, d in st["calendars"]])
+          [[u, d, "principals/users/alice", "Alice", "x"] for u, d in st["calendars"]])
 elif cmd == "dav:create-calendar":
     st["calendars"].append([args[2], args[2] + " (display)"])
 elif cmd == "dav:list-addressbooks":
     # the real header has six cells and the rows start with the URI under "Database ID"
     table(["Database ID", "URI", "Displayname", "Owner principal", "Owner displayname", "Writable"],
-          [[u, d, "principals/users/stefan", "Stefan", "x", ""] for u, d in st["books"]])
+          [[u, d, "principals/users/alice", "Alice", "x", ""] for u, d in st["books"]])
 elif cmd == "dav:create-addressbook":
     st["books"].append([args[2], args[2] + " (display)"])
 elif cmd == "dav:list-subscriptions":
@@ -62,6 +77,7 @@ json.dump(st, open(path, "w"))
 '''
 
 FILES = "/remote.php/dav/files/agent/"
+EXAMPLE = os.path.join(os.path.dirname(SCRIPT), os.pardir, "house-structure.example.json")
 
 
 class Dav(BaseHTTPRequestHandler):
@@ -148,6 +164,11 @@ class HouseStructure(unittest.TestCase):
         cls.tmp.cleanup()
 
     def set_state(self, occ_state, dav_state):
+        datadir = os.path.join(self.tmp.name, "data")
+        shutil.rmtree(datadir, ignore_errors=True)
+        occ_state.setdefault("datadir", datadir)
+        for i, _ in enumerate(occ_state["folders"], 1):
+            os.makedirs("%s/__groupfolders/%d/files" % (datadir, i))
         with open(self.occ_state, "w") as f:
             json.dump(occ_state, f)
         Dav.state = dav_state
@@ -156,9 +177,17 @@ class HouseStructure(unittest.TestCase):
         with open(self.occ_state) as f:
             return json.load(f)
 
-    def run_cli(self, *args, occ_cmd=None):
+    def run_cli(self, *args, occ_cmd=None, config=None, config_text=None):
+        path = os.path.join(self.tmp.name, "house-structure.json")
+        with open(EXAMPLE) as f:
+            text = f.read()
+        if config is not None:
+            text = json.dumps(config)
+        with open(path, "w") as f:
+            f.write(text if config_text is None else config_text)
         env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.server.server_port, NC_PASSWORD_FILE=self.pw,
-                   NC_OCC=occ_cmd or "%s -I %s %s" % (sys.executable, self.occ, self.occ_state))
+                   NC_OCC=occ_cmd or "%s -I %s %s" % (sys.executable, self.occ, self.occ_state),
+                   NC_EXEC="env", NC_STRUCTURE_CONFIG=path)
         p = subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, env=env, timeout=60)
         return p.returncode, p.stdout.decode(), p.stderr.decode()
 
@@ -168,7 +197,10 @@ class HouseStructure(unittest.TestCase):
         self.set_state(occ, {"dirs": [], "calendar": None, "shares": []})
 
     def writes(self):
-        return [a for a in self.occ_now()["log"] if a[0] in ("groupfolders:create", "groupfolders:group") or a[0].startswith("dav:create")]
+        return [a for a in self.occ_now()["log"] if a[0] in ("groupfolders:create", "groupfolders:group", "group:add", "group:adduser") or a[0].startswith("dav:create")]
+
+    def storage(self, fid, rel=""):
+        return os.path.join(self.tmp.name, "data", "__groupfolders", str(fid), "files", rel)
 
     def test_dry_run_changes_nothing(self):
         self.empty()
@@ -185,11 +217,14 @@ class HouseStructure(unittest.TestCase):
         rc, out, err = self.run_cli()
         self.assertEqual(rc, 0, err)
         st = self.occ_now()
-        self.assertEqual([f["name"] for f in st["folders"]], ["House", "UTT", "Agents", "Migration"])
+        self.assertEqual([f["name"] for f in st["folders"]], ["House", "Company", "Agents", "Migration"])
         self.assertEqual(st["folders"][2]["groups"], {"admin": ["read", "write", "share", "delete"], "agents": ["read", "write", "delete"]})
-        self.assertEqual(st["calendars"][1], ["UTT", "UTT (display)"])
-        self.assertEqual(st["books"][1], ["UTT", "UTT (display)"])
+        self.assertEqual(st["calendars"][1], ["Company", "Company (display)"])
+        self.assertEqual(st["books"][1], ["Company", "Company (display)"])
         self.assertEqual(st["subs"][0][0], "Holidays in Germany")
+        self.assertEqual((st["groups"]["hr"], st["display"]["hr"]), (["alice"], "HR"))
+        self.assertTrue(os.path.isdir(self.storage(2, "Training/Interviewing")))
+        self.assertTrue(os.path.isdir(self.storage(2, "Decks")))
         self.assertEqual(Dav.state["dirs"], ["Agents/in", "Agents/out"])
         self.assertNotIn("private_mkcol", Dav.state)
         self.assertEqual(Dav.state["calendar"], "Agents")
@@ -202,8 +237,8 @@ class HouseStructure(unittest.TestCase):
 
     def test_adds_only_missing_group_and_keeps_existing_permissions(self):
         self.set_state({"folders": [{"name": "Agents", "groups": {"admin": ["read"]}}],
-                        "calendars": [["personal", "Personal"], ["UTT", "UTT"]], "books": [["contacts", "Contacts"], ["UTT", "UTT"]],
-                        "subs": [["Holidays in Germany", "x"]]},
+                        "calendars": [["personal", "Personal"], ["Company", "Company"]], "books": [["contacts", "Contacts"], ["Company", "Company"]],
+                        "subs": [["Holidays in Germany", "x"]], "groups": {"hr": ["alice"]}},
                        {"dirs": ["Agents/in", "Agents/out"], "calendar": "Agents", "shares": ["admin"]})
         rc, out, err = self.run_cli()
         self.assertEqual(rc, 0, err)
@@ -221,9 +256,9 @@ class HouseStructure(unittest.TestCase):
         self.assertEqual(Dav.state["dirs"], [])
 
     def test_private_agents_folder_in_the_agent_home_is_refused(self):
-        self.set_state({"folders": [{"name": n, "groups": {"admin": ["read"]}} for n in ("House", "UTT", "Agents", "Migration")],
-                        "calendars": [["personal", "Personal"], ["UTT", "UTT"]], "books": [["contacts", "Contacts"], ["UTT", "UTT"]],
-                        "subs": [["Holidays in Germany", "x"]], "drop_agents_grant": True},
+        self.set_state({"folders": [{"name": n, "groups": {"admin": ["read"]}} for n in ("House", "Company", "Agents", "Migration")],
+                        "calendars": [["personal", "Personal"], ["Company", "Company"]], "books": [["contacts", "Contacts"], ["Company", "Company"]],
+                        "subs": [["Holidays in Germany", "x"]], "groups": {"hr": ["alice"]}, "drop_agents_grant": True},
                        {"dirs": [], "calendar": None, "shares": [], "private_agents": True})
         rc, out, err = self.run_cli()
         self.assertEqual(rc, 2)
@@ -231,7 +266,7 @@ class HouseStructure(unittest.TestCase):
         self.assertEqual(Dav.state["dirs"], [])
 
     def test_unknown_groupfolders_shape_fails_closed(self):
-        self.set_state({"folders": [{"name": "Agents", "groups": {"admin": ["read"], "agents": ["read"]}}], "groups_as_list": True,
+        self.set_state({"folders": [{"name": "Agents", "groups": {"admin": ["read"], "agents": ["read"]}}], "groups_as_list": True, "groups": {"hr": ["alice"]},
                         "calendars": [["personal", "Personal"]], "books": [["contacts", "Contacts"]], "subs": []},
                        {"dirs": [], "calendar": None, "shares": []})
         rc, out, err = self.run_cli()
@@ -240,9 +275,9 @@ class HouseStructure(unittest.TestCase):
         self.assertEqual(self.writes(), [])
 
     def test_dry_run_when_agents_exists_without_the_agents_grant(self):
-        self.set_state({"folders": [{"name": n, "groups": {"admin": ["read"]}} for n in ("House", "UTT", "Agents", "Migration")],
-                        "calendars": [["personal", "Personal"], ["UTT", "UTT"]], "books": [["contacts", "Contacts"], ["UTT", "UTT"]],
-                        "subs": [["Holidays in Germany", "x"]]},
+        self.set_state({"folders": [{"name": n, "groups": {"admin": ["read"]}} for n in ("House", "Company", "Agents", "Migration")],
+                        "calendars": [["personal", "Personal"], ["Company", "Company"]], "books": [["contacts", "Contacts"], ["Company", "Company"]],
+                        "subs": [["Holidays in Germany", "x"]], "groups": {"hr": ["alice"]}},
                        {"dirs": [], "calendar": "Agents", "shares": ["admin"]})
         rc, out, err = self.run_cli("--dry-run")
         self.assertEqual(rc, 0, err)
@@ -261,11 +296,101 @@ class HouseStructure(unittest.TestCase):
         self.assertNotIn("did give group agents", out)
         self.assertIn("occ groupfolders:group", err)
 
+    def only_dirs(self):
+        return {"group_folders": [{"name": "Company", "groups": {"admin": ["read"]}, "dirs": ["Decks", "A b/c"]}]}
+
+    def existing_company(self, **flags):
+        occ = {"folders": [{"name": "Company", "groups": {"admin": ["read"]}}], "calendars": [], "books": [], "subs": []}
+        occ.update(flags)
+        self.set_state(occ, {"dirs": [], "calendar": None, "shares": []})
+
+    def test_missing_dirs_only_then_one_scan(self):
+        self.existing_company()
+        os.makedirs(self.storage(1, "Decks"))
+        rc, out, err = self.run_cli(config=self.only_dirs())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip(), "did make folder Company/A b/c")
+        self.assertTrue(os.path.isdir(self.storage(1, "A b/c")))
+        self.assertEqual([a for a in self.occ_now()["log"] if a[0] == "groupfolders:scan"], [["groupfolders:scan", "1"]])
+
+    def test_dry_run_makes_no_dirs(self):
+        self.existing_company()
+        rc, out, err = self.run_cli("--dry-run", config=self.only_dirs())
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would make folder Company/Decks", out)
+        self.assertFalse(os.path.exists(self.storage(1, "Decks")))
+        self.assertNotIn("groupfolders:scan", [a[0] for a in self.occ_now()["log"]])
+
+    def test_unknown_storage_layout_makes_nothing(self):
+        self.existing_company(no_storage=True)
+        shutil.rmtree(self.storage(1))
+        rc, out, err = self.run_cli(config=self.only_dirs())
+        self.assertEqual(rc, 2)
+        self.assertIn("no storage folder", err)
+        self.assertFalse(os.path.exists(self.storage(1)))
+
+    def test_adds_only_the_missing_member(self):
+        self.set_state({"folders": [], "calendars": [], "books": [], "subs": [], "groups": {"hr": ["bob"]}},
+                       {"dirs": [], "calendar": None, "shares": []})
+        rc, out, err = self.run_cli(config={"groups": [{"id": "hr", "members": ["alice", "bob"]}]})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip(), "did add alice to group hr")
+        self.assertEqual(self.occ_now()["groups"]["hr"], ["bob", "alice"])
+
+    def test_bad_config_exits_2_before_any_call(self):
+        bad = [{"groups": [{"id": "admin", "members": ["alice"]}]},
+               {"group_folder": []},
+               {"group_folders": [{"name": "X", "groups": {"admin": ["all"]}}]},
+               {"group_folders": [{"name": "X", "groups": {"admin": ["read"]}, "dirs": ["../up"]}]},
+               {"group_folders": [{"name": "X", "groups": {"admin": ["read"]}, "dirs": ["/etc"]}]},
+               {"agent_dirs": ["Agents"]},
+               {"user_calendars": [["alice"]]},
+               {"groups": [{"id": "-x"}]},
+               []]
+        for cfg in bad:
+            self.empty()
+            rc, out, err = self.run_cli(config=cfg)
+            self.assertEqual(rc, 2, cfg)
+            self.assertIn("bad config", err)
+            self.assertNotIn("Traceback", err)
+            self.assertNotIn("log", self.occ_now())
+
+    def test_config_that_is_not_json(self):
+        self.empty()
+        rc, out, err = self.run_cli(config_text="{nope")
+        self.assertEqual(rc, 2)
+        self.assertIn("is not valid JSON", err)
+
+    def test_missing_docker_exits_2(self):
+        self.empty()
+        rc, out, err = self.run_cli(occ_cmd="/nonexistent/docker")
+        self.assertEqual(rc, 2)
+        self.assertIn("could not start", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_non_json_output_exits_2(self):
+        self.empty()
+        rc, out, err = self.run_cli(occ_cmd="echo Nextcloud is in maintenance mode")
+        self.assertEqual(rc, 2)
+        self.assertIn("did not print JSON", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_timeout_exits_2(self):
+        # In process: the 120 s limit is too long to wait for.
+        spec = importlib.util.spec_from_file_location("house_structure", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with mock.patch.object(mod.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 120)):
+            with self.assertRaises(mod.ncctl.Fail) as cm:
+                mod.occ("group:list")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("timed out", str(cm.exception))
+
     def test_occ_failure_exits_2(self):
         self.empty()
         rc, out, err = self.run_cli(occ_cmd="false")
         self.assertEqual(rc, 2)
-        self.assertIn("occ groupfolders:list --output=json failed", err)
+        self.assertIn("occ group:list --limit=10000 --output=json failed", err)
 
 
 if __name__ == "__main__":
