@@ -32,7 +32,7 @@ jobs:
           systemd-analyze verify backup/nextcloud-backup.service backup/nextcloud-backup.timer \
             pihole-pair/pihole-sync.service pihole-pair/pihole-sync.timer
       - name: ncctl, house-board and house-room tests
-        run: python3 -m unittest scripts/test_ncctl.py scripts/test_house_board.py scripts/test_house_room.py
+        run: python3 -m unittest scripts/test_ncctl.py scripts/test_house_board.py scripts/test_house_room.py scripts/test_house_structure.py
       - name: pihole-pair tests
         run: python3 -m unittest pihole-pair/test_pihole_sync.py
       - name: lan-proxy builds, compose parses, Caddyfile and examples validate
