@@ -258,7 +258,6 @@ class HouseStructure(unittest.TestCase):
         rc, out, err = self.run_cli(occ_cmd="%s -I %s %s" % (sys.executable, fail_on_group, self.occ_state))
         self.assertEqual(rc, 2)
         self.assertIn("did give group admin read+write+share+delete on Agents", out)
-        self.assertNotIn("on Agents\ndid give group agents", out)
         self.assertNotIn("did give group agents", out)
         self.assertIn("occ groupfolders:group", err)
 
