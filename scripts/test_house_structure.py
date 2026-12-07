@@ -239,6 +239,29 @@ class HouseStructure(unittest.TestCase):
         self.assertIn("unexpected groupfolders:list shape", err)
         self.assertEqual(self.writes(), [])
 
+    def test_dry_run_when_agents_exists_without_the_agents_grant(self):
+        self.set_state({"folders": [{"name": n, "groups": {"admin": ["read"]}} for n in ("House", "UTT", "Agents", "Migration")],
+                        "calendars": [["personal", "Personal"], ["UTT", "UTT"]], "books": [["contacts", "Contacts"], ["UTT", "UTT"]],
+                        "subs": [["Holidays in Germany", "x"]]},
+                       {"dirs": [], "calendar": "Agents", "shares": ["admin"]})
+        rc, out, err = self.run_cli("--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would give group agents read+write+delete on Agents", out)
+        self.assertIn("would agent: make folder Agents/in", out)
+        self.assertEqual(self.writes(), [])
+
+    def test_failed_write_is_not_reported_as_done(self):
+        self.empty()
+        fail_on_group = os.path.join(self.tmp.name, "occ_fail_group.py")
+        with open(fail_on_group, "w") as f:
+            f.write(FAKE_OCC.replace('elif cmd == "groupfolders:group":', 'elif cmd == "groupfolders:group" and args[2] == "agents":\n    sys.exit(4)\nelif cmd == "groupfolders:group":'))
+        rc, out, err = self.run_cli(occ_cmd="%s -I %s %s" % (sys.executable, fail_on_group, self.occ_state))
+        self.assertEqual(rc, 2)
+        self.assertIn("did give group admin read+write+share+delete on Agents", out)
+        self.assertNotIn("on Agents\ndid give group agents", out)
+        self.assertNotIn("did give group agents", out)
+        self.assertIn("occ groupfolders:group", err)
+
     def test_occ_failure_exits_2(self):
         self.empty()
         rc, out, err = self.run_cli(occ_cmd="false")

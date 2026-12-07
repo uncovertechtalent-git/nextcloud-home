@@ -73,8 +73,8 @@ def table_cells(text):
 
 
 def group_folders(dry, actions):
-    """Returns the mount points it created (or, in a dry run, would create)."""
-    created = []
+    """Returns the mount points it creates or grants a group on (in a dry run: would)."""
+    changed = set()
     raw = json.loads(occ("groupfolders:list", "--output=json") or "[]")
     folders = list(raw.values()) if isinstance(raw, dict) else raw
     by_name = {}
@@ -88,42 +88,40 @@ def group_folders(dry, actions):
     for name, groups in GROUP_FOLDERS:
         f = by_name.get(name)
         if f is None:
+            have, fid = {}, None
+            if not dry:
+                fid = occ("groupfolders:create", name).strip().split()[-1]
             actions.append("create group folder %s" % name)
-            created.append(name)
-            if dry:
-                have, fid = {}, None
-            else:
-                out = occ("groupfolders:create", name).strip()
-                fid = out.split()[-1]
-                have = {}
+            changed.add(name)
         else:
             fid, have = str(f.get("id")), f.get("groups") or {}
         for g, perms in groups.items():
             if g in have:
                 continue
-            actions.append("give group %s %s on %s" % (g, "+".join(perms), name))
             if not dry:
                 occ("groupfolders:group", fid, g, *perms)
-    return created
+            actions.append("give group %s %s on %s" % (g, "+".join(perms), name))
+            changed.add(name)
+    return changed
 
 
 def user_collections(dry, actions):
     for user, name in USER_CALENDARS:
         if name not in table_first_column(occ("dav:list-calendars", user)):
-            actions.append("create calendar %s for %s" % (name, user))
             if not dry:
                 occ("dav:create-calendar", user, name)
+            actions.append("create calendar %s for %s" % (name, user))
     for user, name in USER_ADDRESSBOOKS:
         if name not in table_first_column(occ("dav:list-addressbooks", user)):
-            actions.append("create address book %s for %s" % (name, user))
             if not dry:
                 occ("dav:create-addressbook", user, name)
+            actions.append("create address book %s for %s" % (name, user))
     for user, name, url in USER_SUBSCRIPTIONS:
         cells = table_cells(occ("dav:list-subscriptions", user))
         if not any(url in row or name in row for row in cells):
-            actions.append("subscribe %s to %s" % (user, name))
             if not dry:
                 occ("dav:create-subscription", user, name, url)
+            actions.append("subscribe %s to %s" % (user, name))
 
 
 MOUNT_TYPE = ('<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns">'
@@ -149,19 +147,19 @@ def agent_side(dry, actions, pending_folders):
     for d in AGENT_DIRS:
         status, _ = ncctl.request("PROPFIND", ncctl.dav_path(d), headers={"Depth": "0"}, ok=(207, 404))
         if status == 404:
-            actions.append("agent: make folder %s" % d)
             if not dry:
                 ncctl.request("MKCOL", ncctl.dav_path(d), ok=(201, 405))
+            actions.append("agent: make folder %s" % d)
     uri, display, groups = AGENT_CALENDAR
     path = "/remote.php/dav/calendars/%s/%s/" % (ncctl.USER, uri)
     status, _ = ncctl.request("PROPFIND", path, headers={"Depth": "0"}, ok=(207, 404))
     shared = set()
     if status == 404:
-        actions.append("agent: create calendar %s" % display)
         if not dry:
             body = ('<?xml version="1.0"?><c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
                     '<d:set><d:prop><d:displayname>%s</d:displayname></d:prop></d:set></c:mkcalendar>' % display)
             ncctl.request("MKCALENDAR", path, body.encode(), {"Content-Type": "application/xml"}, ok=(201,))
+        actions.append("agent: create calendar %s" % display)
     else:
         q = ('<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">'
              '<d:prop><oc:invite/></d:prop></d:propfind>')
@@ -170,20 +168,21 @@ def agent_side(dry, actions, pending_folders):
     for g in groups:
         if g in shared:
             continue
-        actions.append("agent: share calendar %s with group %s (read-write)" % (display, g))
         if not dry:
             body = ('<?xml version="1.0"?><o:share xmlns:d="DAV:" xmlns:o="http://owncloud.org/ns">'
                     '<o:set><d:href>principal:principals/groups/%s</d:href><o:read-write/></o:set></o:share>' % g)
             ncctl.request("POST", path, body.encode(), {"Content-Type": "application/xml"}, ok=(200, 204))
+        actions.append("agent: share calendar %s with group %s (read-write)" % (display, g))
 
 
 def main(argv):
     dry = "--dry-run" in argv
     actions = []
     try:
-        created = group_folders(dry, actions)
+        # Each action is recorded after its write succeeds, so on a failure "did" lists only what was made.
+        changed = group_folders(dry, actions)
         user_collections(dry, actions)
-        agent_side(dry, actions, created)
+        agent_side(dry, actions, changed)
     except ncctl.Fail as e:
         for a in actions:
             print(("would " if dry else "did ") + a)
