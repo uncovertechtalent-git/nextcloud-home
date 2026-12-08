@@ -2,6 +2,12 @@
 	# Set ACME_CA to the Let's Encrypt staging URL while testing.
 	acme_ca {$ACME_CA}
 	admin 127.0.0.1:2019
+	# Trust X-Forwarded-For only from containers on this machine (Docker's
+	# 172.16.0.0/12), e.g. the Nextcloud push daemon; LAN clients stay untrusted,
+	# so nobody on the network can claim another address towards a service.
+	servers {
+		trusted_proxies static 172.16.0.0/12
+	}
 }
 
 # One wildcard site for the whole LAN domain. The certificate is a single

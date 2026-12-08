@@ -248,6 +248,25 @@ Optional: log in through an OIDC provider with Nextcloud's `user_oidc` app. Writ
 
 Off again: `occ user_oidc:provider:delete <name>`, or disable the app. Accounts created through the provider stay and can no longer log in until a password is set for them.
 
+## Office
+
+Optional: Nextcloud Office (the `richdocuments` app) edits docx, xlsx and pptx in the browser through a Collabora Online Development Edition (CODE) server, which `collabora.compose.yml` runs next to Nextcloud on `127.0.0.1:9980`.
+
+1. A name for it on the proxy (`lan-proxy/sites.example/office.caddy`) and in DNS, set as `NC_OFFICE_HOST` in `.env`; add `collabora.compose.yml` to `COMPOSE_FILE` and start it: `docker compose up -d --no-deps collabora`.
+2. `occ app:install richdocuments`, then `occ richdocuments:activate-config --wopi-url http://collabora:9980`. Nextcloud talks to CODE inside the compose network; browsers load the editor from `NC_OFFICE_HOST`, which CODE writes into its discovery file (`server_name`); CODE calls Nextcloud back on `NC_OVERWRITE_HOST`, mapped to this machine, and accepts documents from that host only (`aliasgroup1`).
+
+CODE is the free development edition: fine for a household, with a notice in the editor above a handful of concurrent users. The image is pinned by digest; update it like the Nextcloud image, with a backup first.
+
+## Client Push
+
+Optional: the `notify_push` app tells desktop and phone clients about changes and Talk messages at once instead of letting them poll. `notify-push.compose.yml` runs the daemon the app ships, from the Nextcloud image, on `127.0.0.1:7867`.
+
+1. `occ app:install notify_push`, add `notify-push.compose.yml` to `COMPOSE_FILE`, and add the compose network to `NC_TRUSTED_PROXIES` (see `.env.example`).
+2. The proxy sends `/push/` on the Nextcloud name to the daemon (`lan-proxy/sites.example/nextcloud.caddy`) and trusts forwarded addresses from Docker's networks only (`lan-proxy/Caddyfile`, `trusted_proxies`).
+3. `docker compose up -d --no-deps app cron notify_push` (the app and cron containers get the Nextcloud name mapped to this machine, so Nextcloud can check the route), then `occ notify_push:setup https://<Nextcloud name>/push`; all its checks should pass.
+
+The daemon reads database settings from `config.php`; Redis is named in the compose file, because the image sets the Redis host from the environment at run time.
+
 ## Agent access
 
 A second account, `agent` (group `agents`, no admin rights, small quota), lets scripts and AI agents use Nextcloud as a user. Its app password sits in `secrets/agent_app_password` (mode 600) and never leaves the machine. Create the account and the password once with `occ user:add` and `occ user:auth-tokens:add`, and keep the value in that file; neither script below creates them.
@@ -278,7 +297,7 @@ The agent sees only what is shared with it: it cannot read other users' files, l
 ## Not done
 
 - **TLS on the Nextcloud port itself.** The login travels in clear text on `http://<address>:<port>`. Use the name served by `lan-proxy/` (HTTPS) and keep the port off any network you do not trust.
-- **Talk high-performance backend**, **Office/Collabora**, **mail**.
+- **Talk high-performance backend**, **mail** (mail stays with a mail provider; Nextcloud Mail is the client).
 - **Single sign-on.** Nextcloud can be the OIDC provider for other services (the "OIDC Identity Provider" app); not set up.
 - **Alerting on a stale backup**, see "Watch it".
 - **Off-site copy.** The NAS is a second disk in the same building, not a disaster recovery plan.

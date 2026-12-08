@@ -1,0 +1,36 @@
+# Optional: Nextcloud Office, through a Collabora Online Development Edition
+# (CODE) server next to Nextcloud (README.md, "Office").
+# Opt in from .env:
+#   COMPOSE_FILE=docker-compose.yml:collabora.compose.yml   (add to what is there)
+# It needs its own name on the reverse proxy (lan-proxy/sites.example/office.caddy)
+# and DNS for that name, set as NC_OFFICE_HOST in .env. Then, once:
+#   occ richdocuments:activate-config --wopi-url http://collabora:9980
+#
+# Nextcloud and the browser both reach CODE through the proxy name; CODE calls
+# Nextcloud back on NC_OVERWRITE_HOST, the only host it accepts documents from.
+# TLS ends at the proxy, so CODE itself serves plain HTTP on 127.0.0.1.
+services:
+  collabora:
+    image: collabora/code@sha256:a2f5d4e88addd46033d8440f7a13b82f7e6fe444bf8c6b5a3eadc789f0b5342b  # pulled 2026-12-08, built 2026-11-20
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${NC_OFFICE_PORT:-9980}:9980"
+    environment:
+      aliasgroup1: "https://${NC_OVERWRITE_HOST:?set NC_OVERWRITE_HOST in .env}:443"
+      # The name browsers use (the proxy's). Collabora puts it into its discovery
+      # file, so the editor loads from it even when Nextcloud asks on the
+      # internal address (wopi_url http://collabora:9980).
+      server_name: "${NC_OFFICE_HOST:?set NC_OFFICE_HOST in .env, e.g. office.lan.example.org}"
+      extra_params: "--o:ssl.enable=false --o:ssl.termination=true --o:welcome.enable=false --o:home_mode.enable=true"
+      dictionaries: "de_DE en_GB en_US"
+    # Reaches Nextcloud through the proxy on this machine: the LAN name does not
+    # resolve inside the container, so map it to the host (as oidc.compose.yml does).
+    extra_hosts:
+      - "${NC_OVERWRITE_HOST:?set NC_OVERWRITE_HOST in .env}:host-gateway"
+    cap_add:
+      - MKNOD
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
