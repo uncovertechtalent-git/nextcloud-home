@@ -261,8 +261,8 @@ CODE is the free development edition: fine for a household, with a notice in the
 
 Optional: the `notify_push` app tells desktop and phone clients about changes and Talk messages at once instead of letting them poll. `notify-push.compose.yml` runs the daemon the app ships, from the Nextcloud image, on `127.0.0.1:7867`.
 
-1. `occ app:install notify_push`, add `notify-push.compose.yml` to `COMPOSE_FILE`, and add the compose network to `NC_TRUSTED_PROXIES` (see `.env.example`).
-2. The proxy sends `/push/` on the Nextcloud name to the daemon (`lan-proxy/sites.example/nextcloud.caddy`) and trusts forwarded addresses from Docker's networks only (`lan-proxy/Caddyfile`, `trusted_proxies`).
+1. `occ app:install notify_push` first (without its binary the container restarts in a loop), then add `notify-push.compose.yml` to `COMPOSE_FILE`, and add the compose network to `NC_TRUSTED_PROXIES` (see `.env.example`).
+2. The proxy sends `/push/` on the Nextcloud name to the daemon (`lan-proxy/sites.example/nextcloud.caddy`) and trusts forwarded addresses from Docker's networks only (`lan-proxy/Caddyfile`, `trusted_proxies`). That setting covers every site the proxy serves: a container on the machine can then name any client address towards any service, while LAN clients cannot.
 3. `docker compose up -d --no-deps app cron notify_push` (the app and cron containers get the Nextcloud name mapped to this machine, so Nextcloud can check the route), then `occ notify_push:setup https://<Nextcloud name>/push`; all its checks should pass.
 
 The daemon reads database settings from `config.php`; Redis is named in the compose file, because the image sets the Redis host from the environment at run time.

@@ -6,8 +6,9 @@
 # and DNS for that name, set as NC_OFFICE_HOST in .env. Then, once:
 #   occ richdocuments:activate-config --wopi-url http://collabora:9980
 #
-# Nextcloud and the browser both reach CODE through the proxy name; CODE calls
-# Nextcloud back on NC_OVERWRITE_HOST, the only host it accepts documents from.
+# Nextcloud reaches CODE inside the compose network (http://collabora:9980),
+# browsers through the proxy name; CODE calls Nextcloud back on
+# NC_OVERWRITE_HOST, the only host it accepts documents from.
 # TLS ends at the proxy, so CODE itself serves plain HTTP on 127.0.0.1.
 services:
   collabora:

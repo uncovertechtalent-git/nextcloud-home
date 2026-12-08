@@ -23,7 +23,8 @@ services:
     image: nextcloud:35-apache
     restart: unless-stopped
     user: www-data
-    entrypoint: ["/var/www/html/custom_apps/notify_push/bin/x86_64/notify_push", "/var/www/html/config/config.php"]
+    # Install the app before opting in: without its binary the container restarts in a loop.
+    entrypoint: ["/var/www/html/custom_apps/notify_push/bin/${NC_PUSH_ARCH:-x86_64}/notify_push", "/var/www/html/config/config.php"]
     depends_on:
       app:
         condition: service_healthy

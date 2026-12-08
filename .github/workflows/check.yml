@@ -23,6 +23,10 @@ jobs:
           cp .env.example .env
           sh scripts/init-secrets.sh
           docker compose config -q
+      - name: optional compose files parse
+        run: |
+          printf 'NC_OVERWRITE_HOST=nextcloud.lan.example.org\nNC_OFFICE_HOST=office.lan.example.org\nNC_OIDC_HOST=idp.lan.example.org\n' >> .env
+          COMPOSE_FILE=docker-compose.yml:oidc.compose.yml:collabora.compose.yml:notify-push.compose.yml docker compose config -q
       - name: systemd units verify
         run: |
           sudo install -m 755 backup/nextcloud-backup.sh /usr/local/sbin/nextcloud-backup
