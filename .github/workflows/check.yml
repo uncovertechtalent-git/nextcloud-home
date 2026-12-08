@@ -23,6 +23,13 @@ jobs:
           cp .env.example .env
           sh scripts/init-secrets.sh
           docker compose config -q
+      - name: backup script's compose call works from another folder with the SSO override on
+        run: |
+          printf 'COMPOSE_FILE=docker-compose.yml:oidc.compose.yml\nNC_OIDC_HOST=idp.example.org\n' >> .env
+          eval "$(grep '^compose()' backup/nextcloud-backup.sh)"
+          STACK_DIR="$PWD"
+          cd /
+          compose config -q
       - name: systemd units verify
         run: |
           sudo install -m 755 backup/nextcloud-backup.sh /usr/local/sbin/nextcloud-backup

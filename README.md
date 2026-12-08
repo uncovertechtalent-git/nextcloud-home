@@ -183,7 +183,7 @@ echo "restoring stamp $stamp from generation $gen"
 
 1. **Compose files.** Copy `docker-compose.yml` and `scripts/init-secrets.sh` from this repository into `$STACK` (the config archive also holds the compose file).
 
-2. **Config.** Restores `html/config`, `html/custom_apps`, `html/themes`, `secrets/`, `.env` and `docker-compose.yml`. The backup leaves out the admin password file; `init-secrets.sh` recreates exactly the missing file and keeps the others.
+2. **Config.** Restores `html/config`, `html/custom_apps`, `html/themes`, `secrets/`, `.env`, `docker-compose.yml` and, with single sign-on, `oidc.compose.yml`. The backup leaves out the admin password file; `init-secrets.sh` recreates exactly the missing file and keeps the others.
 
    ```sh
    nas "$SUDO cat $NAS_DIR/config/config-$stamp.tar" | tar -x --numeric-owner -C "$STACK"
