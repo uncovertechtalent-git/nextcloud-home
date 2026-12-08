@@ -101,7 +101,7 @@ Nextcloud upgrades one major version at a time. To move from 35 to 36, change th
 
 ```
 data/<generation>/<stamp>-a.tar, <stamp>-b.tar   user files
-config/config-<stamp>.tar                        html/config, custom_apps, themes, secrets, .env, docker-compose.yml
+config/config-<stamp>.tar                        html/config, custom_apps, themes, secrets, .env, docker-compose.yml, every *.compose.yml
 db/nextcloud-<stamp>.sql.gz                      database dump
 LAST_OK                                          stamp of the last run that finished
 ```
@@ -181,9 +181,9 @@ gen=$(nas "$SUDO find $NAS_DIR/data -name '$stamp-b.tar'" | sed 's#/[^/]*$##; s#
 echo "restoring stamp $stamp from generation $gen"
 ```
 
-1. **Compose files.** Copy `docker-compose.yml` and `scripts/init-secrets.sh` from this repository into `$STACK` (the config archive also holds the compose file). Copy every `*.compose.yml` that `COMPOSE_FILE` in the restored `.env` names as well: config archives made before 2026-12-09 may not contain them all.
+1. **Compose files.** Copy `docker-compose.yml` and `scripts/init-secrets.sh` from this repository into `$STACK` (the config archive also holds the compose file).
 
-2. **Config.** Restores `html/config`, `html/custom_apps`, `html/themes`, `secrets/`, `.env`, `docker-compose.yml` and every `*.compose.yml` that was beside it. The backup leaves out the admin password file; `init-secrets.sh` recreates exactly the missing file and keeps the others.
+2. **Config.** Restores `html/config`, `html/custom_apps`, `html/themes`, `secrets/`, `.env`, `docker-compose.yml` and every `*.compose.yml` that was beside it. An archive made by an older version of the script may lack some of them: copy any file that `COMPOSE_FILE` in the restored `.env` names and that is not there from this repository. The backup leaves out the admin password file; `init-secrets.sh` recreates exactly the missing file and keeps the others.
 
    ```sh
    nas "$SUDO cat $NAS_DIR/config/config-$stamp.tar" | tar -x --numeric-owner -C "$STACK"

@@ -168,7 +168,8 @@ data_pass a 2
 # must not come back stuck in maintenance.
 log "config archive"
 # COMPOSE_FILE in .env may name optional override files; take every one that is
-# in the stack folder, so a new add-on needs no change here.
+# in the stack folder, so a new add-on needs no change here. An override named
+# any other way is not taken: name new ones <something>.compose.yml.
 extra=()
 for f in "$STACK_DIR"/*.compose.yml; do
   if [ -e "$f" ]; then extra+=("${f##*/}"); fi
