@@ -1,0 +1,48 @@
+# Optional: Client Push (the notify_push app), so desktop and phone clients
+# hear about changes and Talk messages at once instead of polling (README.md,
+# "Client Push").
+# Install the app first (occ app:install notify_push), then opt in from .env:
+#   COMPOSE_FILE=docker-compose.yml:notify-push.compose.yml   (add to what is there)
+# The proxy sends /push/ on the Nextcloud name to this daemon
+# (lan-proxy/sites.example/nextcloud.caddy). Then, once:
+#   occ notify_push:setup https://<Nextcloud name>/push
+#
+# The daemon is the binary the app ships, run from the Nextcloud image; it
+# reads database and Redis settings from config.php (read-only mount).
+services:
+  # Nextcloud checks the push route through its own public name; inside the
+  # container that name does not resolve, so map it to the host.
+  app:
+    extra_hosts:
+      - "${NC_OVERWRITE_HOST:?set NC_OVERWRITE_HOST in .env}:host-gateway"
+  cron:
+    extra_hosts:
+      - "${NC_OVERWRITE_HOST:?set NC_OVERWRITE_HOST in .env}:host-gateway"
+
+  notify_push:
+    image: nextcloud:35-apache
+    restart: unless-stopped
+    user: www-data
+    # Install the app before opting in: without its binary the container restarts in a loop.
+    entrypoint: ["/var/www/html/custom_apps/notify_push/bin/${NC_PUSH_ARCH:-x86_64}/notify_push", "/var/www/html/config/config.php"]
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      PORT: "7867"
+      # The image sets the Redis host in config/redis.config.php from the
+      # environment at run time, which the daemon cannot evaluate; name it here.
+      REDIS_URL: "redis://redis"
+    # Reaches Nextcloud through the proxy on this machine: the LAN name does not
+    # resolve inside the container, so map it to the host (as oidc.compose.yml does).
+    extra_hosts:
+      - "${NC_OVERWRITE_HOST:?set NC_OVERWRITE_HOST in .env}:host-gateway"
+    ports:
+      - "127.0.0.1:${NC_PUSH_PORT:-7867}:7867"
+    volumes:
+      - ./html:/var/www/html:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

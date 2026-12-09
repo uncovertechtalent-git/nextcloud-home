@@ -1,0 +1,7 @@
+# Collabora Online (CODE) for Nextcloud Office, on the same machine, port 9980
+# (collabora.compose.yml in the Nextcloud stack). It needs websockets, which
+# reverse_proxy passes through as they are.
+@office host office.{$LAN_DOMAIN}
+handle @office {
+	reverse_proxy 127.0.0.1:9980
+}
