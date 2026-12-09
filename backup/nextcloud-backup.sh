@@ -23,7 +23,7 @@
 #       a full archive (<generation>-a.tar); every later archive is
 #       incremental to the one before
 #   config/config-<stamp>.tar        html/config, custom_apps, themes, secrets,
-#       .env and docker-compose.yml
+#       .env, docker-compose.yml and, if present, oidc.compose.yml
 #   db/nextcloud-<stamp>.sql.gz
 #   LAST_OK                          stamp of the last run that finished
 # A <stamp> is YYYY-MM-DD_HHMMSS. Files still being written end in .partial.
@@ -55,7 +55,9 @@ SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes -o UserKnownHostsFile="$KNOWN_HOSTS" -o 
 log() { echo "$(date '+%F %T') $*"; }
 nas() { "${SSH[@]}" -n "$NAS_TARGET" "$@"; }            # no stdin: safe inside loops
 nas_in() { "${SSH[@]}" "$NAS_TARGET" "$@"; }             # passes stdin through
-compose() { docker compose --project-directory "$STACK_DIR" "$@"; }
+# Run from the stack folder: a relative COMPOSE_FILE in .env is resolved against
+# the working directory, which --project-directory does not change.
+compose() { (cd "$STACK_DIR" && docker compose "$@"); }
 occ() { compose exec -T -u www-data app php occ "$@" </dev/null; }
 
 # One run at a time.
@@ -165,8 +167,11 @@ data_pass a 2
 # Before maintenance mode goes on: config.php records that flag, and a restore
 # must not come back stuck in maintenance.
 log "config archive"
+# The override file is there only with single sign-on; .env then names it.
+extra=()
+if [ -e "$STACK_DIR/oidc.compose.yml" ]; then extra+=(oidc.compose.yml); fi
 tar_up 1 "$NAS_DIR/config/config-$STAMP.tar" --exclude='secrets/admin_password' \
-  html/config html/custom_apps html/themes secrets .env docker-compose.yml
+  html/config html/custom_apps html/themes secrets .env docker-compose.yml "${extra[@]}"
 
 log "maintenance mode on"
 touch "$MARKER"
