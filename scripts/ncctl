@@ -385,6 +385,8 @@ def cmd_raw(args):
     if len(args) < 2:
         raise Fail("usage: ncctl raw METHOD PATH [-H 'K: V'] [--data-binary @FILE|TEXT]")
     method, path, rest = args[0].upper(), args[1], args[2:]
+    if method not in ("GET", "HEAD", "PROPFIND") and mail_path(path):
+        raise Fail("raw does not write to Mail: drafts go through ncctl mail draft, and sending stays with the person")
     headers, body = {}, None
     i = 0
     while i < len(rest):
@@ -409,6 +411,11 @@ def cmd_raw(args):
 
 
 # --- mail (Nextcloud Mail, accounts delegated to the agent) ---------------
+#
+# The agent's app password could send in Mail (a delegate may do what the owner
+# may). ncctl keeps to reading and drafts, and raw refuses other Mail writes, so
+# a mistake or a steered prompt cannot send through these tools. A direct HTTP
+# call with the password still could: the line is this tool, not the credential.
 
 MAIL = "/index.php/apps/mail/api"
 SPECIAL = ("inbox", "sent", "drafts", "junk", "trash", "archive")
@@ -424,6 +431,12 @@ def opt(rest, name, has_value=True):
     if i + 1 >= len(rest):
         raise Fail("%s needs a value" % name)
     return rest[i + 1], rest[:i] + rest[i + 2:]
+
+
+def mail_path(path):
+    p = urllib.parse.unquote(path).lower()
+    p = re.sub(r"/+", "/", p.split("?", 1)[0])
+    return "/apps/mail/" in p + "/"
 
 
 def no_breaks(value, what):
@@ -453,11 +466,16 @@ def account_id(accts, wanted):
 
 
 def addr(lst):
-    """Mail's [{label, email}] to 'Label <email>' strings."""
+    """Mail's [{label, email}] to readable 'Label <email>' strings (no MIME encoding)."""
     out = []
     for a in lst or []:
-        mail, label = a.get("email") or "", a.get("label") or ""
-        out.append(email.utils.formataddr((label, mail)) if label and label != mail else mail)
+        mail, label = a.get("email") or "", (a.get("label") or "").strip()
+        if not label or label == mail:
+            out.append(mail)
+        elif re.search(r'[()<>\[\]:;@,."\\]', label):
+            out.append('"%s" <%s>' % (label.replace("\\", "\\\\").replace('"', '\\"'), mail))
+        else:
+            out.append("%s <%s>" % (label, mail))
     return out
 
 
@@ -568,7 +586,14 @@ def cmd_mail(args):
         q = {"mailboxId": mbox, "limit": n}
         if filt:
             q["filter"] = no_breaks(filt, "--filter")
-        msgs = api("GET", MAIL + "/messages?" + urllib.parse.urlencode(q))
+        try:
+            msgs = api("GET", MAIL + "/messages?" + urllib.parse.urlencode(q))
+        except Fail as e:
+            if "MailboxNotCachedException" not in str(e):
+                raise
+            # Mail lists only folders it has cached; a first sync caches one (no change to mail)
+            api("POST", MAIL + "/mailboxes/%d/sync" % mbox, {"ids": [], "init": True, "sortOrder": "newest"})
+            msgs = api("GET", MAIL + "/messages?" + urllib.parse.urlencode(q))
         emit([{"id": m.get("databaseId"), "date": when(m.get("dateInt")), "from": addr(m.get("from")),
                "to": addr(m.get("to")), "subject": m.get("subject"),
                "seen": (m.get("flags") or {}).get("seen", False),
@@ -639,16 +664,17 @@ def mail_draft(rest):
         if not re.match(r"(?i)^\s*re\s*:", subject):
             subject = "Re: " + subject
         in_reply_to = m.get("messageId")
-        if alias_arg is None:  # answer from the alias the mail was sent to
-            for a in (m.get("to") or []) + (m.get("cc") or []):
-                for al in acct_doc.get("aliases") or []:
-                    if (a.get("email") or "").lower() == (al.get("alias") or "").lower():
-                        alias_arg = al.get("id")
-                        break
-                if alias_arg is not None:
-                    break
+        if alias_arg is None:  # answer from the address the mail was sent to: main address first, then To, then Cc
+            got = [(a.get("email") or "").lower() for a in (m.get("to") or []) + (m.get("cc") or [])]
+            main = (acct_doc.get("emailAddress") or "").lower()
+            if main not in got:
+                by_addr = {(al.get("alias") or "").lower(): al.get("id") for al in acct_doc.get("aliases") or []}
+                alias_arg = next((by_addr[e] for e in got if e in by_addr), None)
         if quote:
-            quoted = "\n".join("> " + line for line in message_text(m)[:20000].splitlines())
+            orig_text = message_text(m)
+            if len(orig_text) > 20000:
+                orig_text = orig_text[:20000] + "\n[... cut at 20000 characters]"
+            quoted = "\n".join("> " + line for line in orig_text.splitlines())
             who = ", ".join(orig_from) or "someone"
             body = (body.rstrip("\n") + "\n\n" if body else "") + "On %s, %s wrote:\n%s\n" % (when(m.get("dateInt")), who, quoted)
     else:

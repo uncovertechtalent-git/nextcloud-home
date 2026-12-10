@@ -11,5 +11,15 @@ BASE="${NC_AGENT_BASE:-http://127.0.0.1:8380}"
 usage="usage: nc-agent METHOD PATH [curl options]"
 method=${1:?$usage}; rpath=${2:?$usage}; shift 2
 case "$rpath" in /*) ;; *) echo "the path must start with /" >&2; exit 64 ;; esac
+# Mail: read only here. Drafts go through `ncctl mail draft`; sending stays with the person.
+# This stops mistakes, not intent: the app password itself could still send.
+lc_method=$(printf %s "$method" | tr '[:lower:]' '[:upper:]')
+if printf '%s\n' "$rpath" "$@" | tr '[:upper:]' '[:lower:]' | grep -q 'apps/mail'; then
+  case "$lc_method" in GET|HEAD) ;; *) echo "nc-agent does not write to Mail" >&2; exit 64 ;; esac
+  for a in "$@"; do
+    case "$a" in -X|--request|-X*|--request=*|-d|--data*|-F|--form*|-T|--upload-file)
+      echo "nc-agent does not write to Mail" >&2; exit 64 ;; esac
+  done
+fi
 exec curl -sS -X "$method" -H 'OCS-APIRequest: true' \
   --config <(printf 'user = "agent:%s"\n' "$(cat "$STACK/secrets/agent_app_password")") "$@" "$BASE$rpath"

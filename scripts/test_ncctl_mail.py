@@ -55,7 +55,9 @@ MESSAGES = {
 
 class Fake(BaseHTTPRequestHandler):
     log = []
+    every = []  # all requests of the current test, across run_cli calls
     accounts = [ACCOUNT]
+    cached = {11, 13, 14, 21}
 
     def log_message(self, *a):
         pass
@@ -74,6 +76,7 @@ class Fake(BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
         Fake.log.append((self.command, u.path, q, body))
+        Fake.every.append((self.command, u.path))
         p, m = u.path, self.command
         if m == "GET" and p == MAIL + "/accounts":
             return self._send(200, Fake.accounts)
@@ -81,6 +84,9 @@ class Fake(BaseHTTPRequestHandler):
             return self._send(200, {"mailboxes": BOXES.get(int(q["accountId"]), []), "delimiter": "/"})
         if m == "GET" and p == MAIL + "/messages":
             box = int(q["mailboxId"])
+            if box not in Fake.cached:
+                return self._send(400, {"status": "fail", "data": {"message": "mailbox %d is not cached" % box,
+                                                                     "type": "OCA\\Mail\\Exception\\MailboxNotCachedException"}})
             msgs = [x for x in MESSAGES.values() if x["mailboxId"] == box]
             if "unread" in q.get("filter", ""):
                 msgs = msgs[:1]
@@ -96,6 +102,9 @@ class Fake(BaseHTTPRequestHandler):
             if mid not in MESSAGES:
                 return self._send(404, {"ocs": {"data": "Account not found."}})
             return self._send(200, {"ocs": {"meta": {"status": "ok"}, "data": MESSAGES[mid]}})
+        if m == "POST" and p.startswith(MAIL + "/mailboxes/") and p.endswith("/sync"):
+            Fake.cached.add(int(p.split("/")[-2]))
+            return self._send(200, {"newMessages": [], "changedMessages": [], "vanishedMessages": []})
         if m == "POST" and p == MAIL + "/drafts":
             return self._send(201, {"status": "success", "data": {"id": 555}})
         if m == "POST" and p == MAIL + "/drafts/move/555":
@@ -122,10 +131,12 @@ class MailTest(unittest.TestCase):
 
     def setUp(self):
         Fake.accounts = [ACCOUNT]
+        Fake.cached = {11, 13, 14, 21}
+        Fake.every = []
 
     def tearDown(self):
-        writes = [(m, p) for m, p, _, _ in Fake.log if m != "GET"]
-        allowed = {("POST", MAIL + "/drafts"), ("POST", MAIL + "/drafts/move/555")}
+        writes = [(m, p) for m, p in Fake.every if m != "GET"]
+        allowed = {("POST", MAIL + "/drafts"), ("POST", MAIL + "/drafts/move/555"), ("POST", MAIL + "/mailboxes/12/sync")}
         self.assertTrue(set(writes) <= allowed, writes)
 
     def run_cli(self, *args, stdin=None):
@@ -175,6 +186,14 @@ class MailTest(unittest.TestCase):
         self.assertEqual([q for _, p, q, _ in Fake.log if p == MAIL + "/messages"][0]["mailboxId"], "14")
         self.ok("list", "13", "-n", "5")
         self.assertNotIn(MAIL + "/accounts", [p for _, p, _, _ in Fake.log])  # an id needs no lookup
+
+    def test_uncached_folder_gets_a_first_sync(self):
+        r = self.ok("list", "drafts")
+        self.assertEqual(r, [])
+        calls = [(m, p) for m, p, _, _ in Fake.log if p.startswith(MAIL + "/m")]
+        self.assertEqual(calls[-3:], [("GET", MAIL + "/messages"), ("POST", MAIL + "/mailboxes/12/sync"), ("GET", MAIL + "/messages")])
+        sync = [json.loads(b) for m, p, _, b in Fake.log if p.endswith("/sync")][0]
+        self.assertTrue(sync["init"])
 
     def test_list_filter_passed_through(self):
         r = self.ok("list", "--filter", "is:unread from:ann", "-n", "3")
@@ -248,9 +267,17 @@ class MailTest(unittest.TestCase):
         self.assertEqual(d["cc"], [])
         self.assertEqual(d["subject"], "Re: Grüße")
         self.assertEqual(d["inReplyToMessageId"], "<m1@example.org>")
-        self.assertEqual(d["aliasId"], 7)  # info@ was on Cc: answer from it
+        self.assertIsNone(d["aliasId"])  # sent to the main address: answer from it, not from the alias on Cc
         self.assertFalse(r["reply_to_used"])
         self.assertEqual(r["original_from"], ["Ann Example <ann@example.org>"])
+
+    def test_reply_from_alias_when_main_address_absent(self):
+        MESSAGES[104] = dict(MESSAGES[101], id=104, to=[{"label": "", "email": "INFO@utt.example"}], cc=[])
+        try:
+            self.ok("draft", "--reply", "104", "ok")
+            self.assertEqual(self.draft_payload()["aliasId"], 7)
+        finally:
+            del MESSAGES[104]
 
     def test_reply_all_skips_own(self):
         self.ok("draft", "--reply", "101", "--all", "ok")
@@ -292,6 +319,25 @@ class MailTest(unittest.TestCase):
         self.ok("draft", "--reply", "201", "ok")  # the account comes from the message's folder
         self.assertEqual(self.draft_payload()["accountId"], 2)
         self.assertEqual(self.run_cli("list", "--account", "9")[0], 1)
+
+    def test_names_stay_readable(self):
+        MESSAGES[105] = dict(MESSAGES[101], id=105, **{"from": [{"label": "Jürgen Müller", "email": "j@example.de"}]})
+        MESSAGES[106] = dict(MESSAGES[101], id=106, **{"from": [{"label": "Doe, Jane", "email": "jd@example.org"}]})
+        try:
+            self.assertEqual(self.ok("read", "105")["from"], ["Jürgen Müller <j@example.de>"])
+            self.assertEqual(self.ok("read", "106")["from"], ['"Doe, Jane" <jd@example.org>'])
+        finally:
+            del MESSAGES[105], MESSAGES[106]
+
+    def test_raw_refuses_mail_writes(self):
+        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.server.server_port, NC_PASSWORD_FILE=self.pw)
+        for method, path in (("POST", "/index.php/apps/mail/api/outbox/1/send"), ("DELETE", "/apps/mail/api/messages/101"),
+                             ("PUT", "/index.php/apps//MAIL/api/messages/101/flags"), ("POST", "/index.php/apps/mail%2Fapi/drafts")):
+            p = subprocess.run([sys.executable, "-I", SCRIPT, "raw", method, path], capture_output=True, env=env, timeout=30)
+            self.assertEqual(p.returncode, 1, path)
+            self.assertIn(b"does not write to Mail", p.stderr)
+        p = subprocess.run([sys.executable, "-I", SCRIPT, "raw", "GET", MAIL + "/accounts"], capture_output=True, env=env, timeout=30)
+        self.assertEqual(p.returncode, 0)
 
     def test_no_change_commands(self):
         for sub in ("send", "delete", "move", "flag"):
