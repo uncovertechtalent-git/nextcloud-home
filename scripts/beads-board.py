@@ -15,6 +15,11 @@ it the full list (closed issues included), or it stops before deleting much. Per
 text or labels changed, moves cards whose column changed, and deletes cards of
 issues that left the board (closed longer ago than --done-days, or gone).
 
+Routes: an issue with the label "publishing" goes to the board Publishing instead of
+Beads (ROUTES below). Each board is synced on its own pass over the same full input, so
+a card of an issue that changed route is deleted from the old board and created on the
+new one; column, labels and text follow the same rules on both boards.
+
 Columns: Ready (open, nothing open blocking it), In progress, Blocked (open with
 an open "blocks" dependency, or under a blocked parent), Deferred, Done (closed in the last --done-days
 days, default 14). Labels: priority (P0 to P4) and issue type. The issue's own
@@ -34,6 +39,8 @@ ncctl = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ncctl)
 
 BOARD = ("Beads", "6f5b9a")
+# (label, board): an issue carrying the label is mirrored to that board and not to BOARD. First match wins.
+ROUTES = [("publishing", ("Publishing", "e9322d"))]
 STACKS = ["Ready", "In progress", "Blocked", "Deferred", "Done"]
 PRIORITY_COLORS = {0: "e9322d", 1: "f58b0a", 2: "f1db50", 3: "31cc7c", 4: "999999"}
 TYPE_COLORS = {"epic": "6f5b9a", "feature": "317ccc", "task": "0082c9", "bug": "ff7a66", "chore": "999999"}
@@ -128,20 +135,26 @@ def wanted_labels(issue):
     return labels
 
 
-def ensure_board(dry, actions):
+def route(issue):
+    """The board (title, color) an issue is mirrored to."""
+    labels = issue.get("labels") or []
+    return next((board for label, board in ROUTES if label in labels), BOARD)
+
+
+def ensure_board(dry, actions, board_def=BOARD):
     """Board, stacks, labels, shares: adds only what is missing. Returns (board id or None, stack ids, label ids)."""
     api, deck = ncctl.api, ncctl.DECK
-    boards = [b for b in api("GET", deck + "/boards") if b["title"] == BOARD[0] and not b.get("archived")]
+    boards = [b for b in api("GET", deck + "/boards") if b["title"] == board_def[0] and not b.get("archived")]
     if len(boards) > 1:
-        raise ncctl.Fail("more than one board called %r; remove or rename the extras first" % BOARD[0], 2)
+        raise ncctl.Fail("more than one board called %r; remove or rename the extras first" % board_def[0], 2)
     if boards:
         bid = boards[0]["id"]
     elif dry:
-        actions.append("create board %s" % BOARD[0])
+        actions.append("create board %s" % board_def[0])
         return None, {}, {}
     else:
-        bid = api("POST", deck + "/boards", {"title": BOARD[0], "color": BOARD[1]})["id"]
-        actions.append("create board %s" % BOARD[0])
+        bid = api("POST", deck + "/boards", {"title": board_def[0], "color": board_def[1]})["id"]
+        actions.append("create board %s" % board_def[0])
     board = api("GET", "%s/boards/%d" % (deck, bid))
     stacks = {s["title"]: s["id"] for s in api("GET", "%s/boards/%d/stacks" % (deck, bid))}
     for order, title in enumerate(STACKS):
@@ -170,16 +183,20 @@ def ensure_board(dry, actions):
     return bid, stacks, labels
 
 
-def sync(items, dry, done_days, now=None, allow_mass_delete=False):
+def sync(items, dry, done_days, now=None, allow_mass_delete=False, board_def=BOARD):
+    """Mirror the issues routed to board_def onto that board. Every input id counts as known, so a card of an
+    issue routed elsewhere is deleted here."""
     api, deck = ncctl.api, ncctl.DECK
     now = now or datetime.datetime.now(datetime.timezone.utc)
     actions, counts = [], {"create": 0, "update": 0, "relabel": 0, "move": 0, "delete": 0, "unchanged": 0, "unknown status": 0}
-    bid, stacks, labels = ensure_board(dry, actions)
+    bid, stacks, labels = ensure_board(dry, actions, board_def)
     open_ids = {i["id"] for i in items if i.get("status") != "closed"}
     want = {}
     for issue in items:
         col = column(issue, open_ids, now, done_days)
         if col == "?":
+            if route(issue) != board_def:  # counted and reported once, on the issue's own board
+                continue
             counts["unknown status"] += 1
             actions.append("skip %s: unknown status %r" % (issue["id"], issue.get("status")))
         elif col:
@@ -194,6 +211,8 @@ def sync(items, dry, done_days, now=None, allow_mass_delete=False):
             if col == "Ready" and parent in want and want[parent][0] == "Blocked":
                 want[iid] = ("Blocked", issue)
                 changed = True
+    # Columns are worked out over every issue (a parent may sit on another board); then keep this board's own.
+    want = {iid: v for iid, v in want.items() if route(v[1]) == board_def}
     known = {i["id"] for i in items}
     have = {}  # issue id -> (stack title, card)
     if bid:
@@ -303,15 +322,24 @@ def main(argv):
         return 64
     try:
         items = load(args[0])
-        bid, actions, counts = sync(items, dry, done_days, allow_mass_delete="--allow-mass-delete" in argv)
     except ncctl.Fail as e:
         print("beads-board: %s" % e, file=sys.stderr)
         return e.code
-    for a in actions if verbose or len(actions) <= 40 else [a for a in actions if not a.startswith(("create card", "label "))]:
-        print(("would " if dry else "did ") + a)
-    print("%s: %d issues in, %s" % ("plan" if dry else "done", len(items), ", ".join("%s %d" % kv for kv in counts.items())))
-    if bid:
-        print("board id %d" % bid)
+    # Routed boards first: an issue that moves gets its new card before the old one is deleted.
+    for board_def in [b for _, b in ROUTES] + [BOARD]:
+        try:
+            bid, actions, counts = sync(items, dry, done_days, allow_mass_delete="--allow-mass-delete" in argv,
+                                        board_def=board_def)
+        except ncctl.Fail as e:
+            print("beads-board: %s: %s" % (board_def[0], e), file=sys.stderr)
+            return e.code
+        for a in actions if verbose or len(actions) <= 40 else [a for a in actions if not a.startswith(("create card", "label "))]:
+            print(("would " if dry else "did ") + a)
+        # "done:" starts the line: the vault's post-commit hook (house-backup.sh) greps ^done: for its log.
+        print("%s: %s, %d issues in, %s" % ("plan" if dry else "done", board_def[0], len(items),
+                                         ", ".join("%s %d" % kv for kv in counts.items())))
+        if bid:
+            print("board id %d" % bid)
     return 0
 
 

@@ -35,15 +35,24 @@ class Deck(BaseHTTPRequestHandler):
     def _handle(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n)) if n else {}
-        st, p, m = Deck.state, self.path, self.command
-        st.setdefault("log", []).append((m, p))
+        top, p, m = Deck.state, self.path, self.command
+        top.setdefault("log", []).append((m, p))
         if p == D + "/boards":
             if m == "GET":
-                return self._send([{"id": 7, "title": t, "archived": False} for t in st["boards"]])
-            st["boards"].append(body["title"])
-            return self._send({"id": 7})
+                return self._send([{"id": 7 + n, "title": t, "archived": False} for n, t in enumerate(top["boards"])])
+            top["boards"].append(body["title"])
+            return self._send({"id": 6 + len(top["boards"])})
+        # Board 7 + n is the n-th board created. The board titled Beads keeps its state in the top-level dicts the
+        # tests read; any other board (Publishing) has its own under top["per"]. Stack and card ids are unique overall.
+        mb = re.match(D + r"/boards/(\d+)", p)
+        bid = int(mb.group(1)) if mb else None
+        if bid is None or not 0 <= bid - 7 < len(top["boards"]):
+            return self._send({}, 404)
+        st = top if top["boards"][bid - 7] == "Beads" else top.setdefault("per", {}).setdefault(
+            bid, {"stacks": {}, "labels": {}, "acl": [], "cards": {}})
+        p = p.replace("/boards/%d" % bid, "/boards/7", 1)
         if p == D + "/boards/7" and m == "GET":
-            return self._send({"id": 7, "labels": [{"id": i, "title": t} for i, t in st["labels"].items()],
+            return self._send({"id": bid, "labels": [{"id": i, "title": t} for i, t in st["labels"].items()],
                                "acl": [{"participant": {"type": t, "primaryKey": n_}} for t, n_ in st["acl"]]})
         if p == D + "/boards/7/labels":
             lid = 100 + len(st["labels"])
@@ -57,14 +66,16 @@ class Deck(BaseHTTPRequestHandler):
                 return self._send([{"id": sid, "title": t, "cards": [dict(c, labels=[{"id": l, "title": st["labels"][l]} for l in c["labels"]])
                                                                        for c in st["cards"].values() if c["stackId"] == sid]}
                                    for sid, t in st["stacks"].items()])
-            sid = 10 + len(st["stacks"])
+            top["sid"] = top.get("sid", 9) + 1
+            sid = top["sid"]
             st["stacks"][sid] = body["title"]
             return self._send({"id": sid})
         mm = re.fullmatch(D + r"/boards/7/stacks/(\d+)/cards(?:/(\d+))?(?:/(\w+))?", p)
         if mm:
             sid, cid, verb = int(mm.group(1)), mm.group(2) and int(mm.group(2)), mm.group(3)
             if cid is None and m == "POST":
-                cid = 1000 + len(st["cards"]) + st.setdefault("deleted", 0)
+                top["cid"] = top.get("cid", 999) + 1
+                cid = top["cid"]
                 st["cards"][cid] = {"id": cid, "stackId": sid, "title": body["title"], "description": body["description"],
                                     "order": body["order"], "owner": {"uid": "agent"}, "labels": []}
                 return self._send(st["cards"][cid])
@@ -77,7 +88,6 @@ class Deck(BaseHTTPRequestHandler):
                 return self._send({"message": "card not in this stack"}, 400)
             if m == "DELETE":
                 del st["cards"][cid]
-                st["deleted"] = st.get("deleted", 0) + 1
                 return self._send({})
             if verb == "assignLabel":
                 card["labels"].append(body["labelId"])
@@ -135,6 +145,11 @@ class BeadsBoardTest(unittest.TestCase):
         p = subprocess.run([sys.executable, "-I", SCRIPT, "-", *args], input=json.dumps(issues).encode(),
                            capture_output=True, env=env, timeout=60)
         return p.returncode, p.stdout.decode(), p.stderr.decode()
+
+    def board(self, title):
+        """The state of a board other than Beads, by title."""
+        bid = 7 + Deck.state["boards"].index(title)
+        return Deck.state["per"][bid]
 
     def columns(self):
         st = Deck.state
@@ -251,6 +266,32 @@ class BeadsBoardTest(unittest.TestCase):
         rc, out, err = self.run_cli(many[:5] + [dict(m, status="closed", closed_at=iso(60)) for m in many[5:]], "--allow-mass-delete")
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(Deck.state["cards"]), 5)
+
+    def test_publishing_label_routes_to_its_own_board(self):
+        issues = [dict(i) for i in ISSUES]
+        issues[0]["labels"] = ["x", "publishing"]   # a1 goes to Publishing; its child a3 and a2's block stay on Beads
+        rc, out, err = self.run_cli(issues)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(Deck.state["boards"], ["Publishing", "Beads"])
+        self.assertEqual([l.split(",")[0] for l in out.splitlines() if l.startswith("done:")], ["done: Publishing", "done: Beads"])
+        pub = self.board("Publishing")
+        self.assertEqual([c["title"] for c in pub["cards"].values()], ["demo-a1 · Ready task"])
+        self.assertEqual(pub["stacks"][next(iter(pub["cards"].values()))["stackId"]], "Ready")
+        self.assertEqual(pub["acl"], [(1, "admin")])
+        cols = self.columns()
+        self.assertNotIn("demo-a1", cols)
+        self.assertEqual((cols["demo-a2"], cols["demo-a2.1"]), ("Blocked", "Blocked"))  # blocked by an issue on the other board
+        # Label taken off: the card moves back to Beads and leaves Publishing.
+        issues[0]["labels"] = ["x"]
+        rc, out, err = self.run_cli(issues)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(pub["cards"], {})
+        self.assertEqual(self.columns()["demo-a1"], "Ready")
+        # Run again: nothing to do on either board.
+        Deck.state["log"] = []
+        rc, out, err = self.run_cli(issues)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.writes(), [])
 
     def test_bad_options_and_missing_file(self):
         env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.server.server_port, NC_PASSWORD_FILE=self.pw)
