@@ -74,24 +74,38 @@ def settings(env):
                 conf = json.load(f)
         except ValueError as e:
             raise Fail(f"{path} is not JSON: {e}")
+        if not isinstance(conf, dict):
+            raise Fail(f"{path} must hold a JSON object")
+    aliases = conf.get("aliases", [])
+    if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases):
+        raise Fail(f'"aliases" in {path} must be a list of addresses')
+    port = env.get("MAIL_PORT") or conf.get("port") or 993
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise Fail(f"mail port is not a number: {port!r}")
     user = env.get("MAIL_USER") or conf.get("user")
     if not user:
         raise Fail(f'no mail user: set MAIL_USER or "user" in {path}')
     return {
         "host": env.get("MAIL_HOST") or conf.get("host") or "imap.mailbox.org",
-        "port": int(env.get("MAIL_PORT") or conf.get("port") or 993),
+        "port": port,
         "user": user,
         "from": env.get("MAIL_FROM") or conf.get("from") or user,
-        "aliases": [x.strip() for x in (env.get("MAIL_ALIASES") or ",".join(conf.get("aliases", []))).split(",") if x.strip()],
+        "aliases": [x.strip() for x in (env.get("MAIL_ALIASES") or ",".join(aliases)).split(",") if x.strip()],
         "password_file": env.get("MAIL_PASSWORD_FILE") or os.path.join(d, "secrets", "mailbox_app_password"),
     }
 
 
 def read_password(path):
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except FileNotFoundError:
         raise Fail(f"password file missing: {path}")
+    if not os.path.isfile(path) or os.path.islink(path):
+        raise Fail(f"password file {path} must be a regular file, not a link")
+    if st.st_uid != os.getuid():
+        raise Fail(f"password file {path} belongs to another user")
     if st.st_mode & 0o077:
         raise Fail(f"password file {path} can be read by others: chmod 600 it")
     with open(path) as f:
@@ -410,8 +424,14 @@ def cmd_draft(c, s, a, body):
     if a.reply is not None:
         examine(c, a.folder)
         orig = BytesParser(policy=policy.default).parsebytes(fetch_message(c, a.reply))
-        to = _addrs(_h(orig, "reply-to") or _h(orig, "from"))
         own = own_addresses(s, sender)
+        orig_from = _h(orig, "from")
+        reply_to = _h(orig, "reply-to")
+        if any(addr.lower() in own for _, addr in _addrs(orig_from)):
+            # our own message (Sent): answer its recipients again
+            to, reply_to_used = _addrs(_h(orig, "to")), False
+        else:
+            to, reply_to_used = _addrs(reply_to or orig_from), bool(reply_to)
         if not a.from_:
             # answer from the address the mail was sent to, when it is one of ours
             name = (_addrs(s["from"]) or [("", "")])[0][0]
@@ -446,13 +466,18 @@ def cmd_draft(c, s, a, body):
         if not a.to or a.subject is None:
             raise Fail("draft needs --to and --subject, or --reply UID")
         to_hdr, cc_hdr, subject = a.to, a.cc or "", a.subject
+        orig_from = reply_to = None
+        reply_to_used = False
     if not to_hdr:
         raise Fail("the draft has no recipient")
-    m["From"] = sender
-    m["To"] = to_hdr
-    if cc_hdr:
-        m["Cc"] = cc_hdr
-    m["Subject"] = subject
+    try:
+        m["From"] = sender
+        m["To"] = to_hdr
+        if cc_hdr:
+            m["Cc"] = cc_hdr
+        m["Subject"] = subject
+    except ValueError as e:  # a line break in a header value, for one
+        raise Fail(f"bad header value: {e}")
     m["Date"] = email.utils.formatdate(localtime=True)
     domain = sender.rsplit("@", 1)[-1].strip("> ") if "@" in sender else None
     m["Message-ID"] = email.utils.make_msgid(domain=domain)
@@ -463,7 +488,10 @@ def cmd_draft(c, s, a, body):
     uid = re.search(r"APPENDUID \d+ (\d+)", _text(data))
     return {"saved": True, "folder": folder, "uid": int(uid.group(1)) if uid else None,
             "from": sender, "to": to_hdr, "cc": cc_hdr or None, "subject": subject,
-            "in_reply_to": m["In-Reply-To"]}
+            "in_reply_to": m["In-Reply-To"],
+            # for a reply: who wrote the original, and whether its Reply-To
+            # (which can point anywhere) chose the recipient
+            "original_from": orig_from, "original_reply_to": reply_to, "reply_to_used": reply_to_used}
 
 
 # --- command line --------------------------------------------------------------

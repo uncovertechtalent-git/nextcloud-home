@@ -336,6 +336,26 @@ class TestDraft(Base):
         self.assertEqual(r["in_reply_to"], "<m1@example.org>")
         self.assertIn(("SELECT", '"INBOX"', True), self.fake.calls)
 
+    def test_reply_reports_no_reply_to(self):
+        r = self.json_of("draft", "--reply", "5", "ok")
+        self.assertFalse(r["reply_to_used"])
+        self.assertEqual(r["original_from"], "Ann Example <ann@example.org>")
+
+    def test_reply_to_own_sent_mail_goes_to_its_recipients(self):
+        sent = MSG1.replace(b"From: Ann Example <ann@example.org>", b"From: Stefan C <stefan@utt.example>") \
+                   .replace(b"To: stefan@utt.example", b"To: carl@example.org")
+        self.fake.boxes["Sent Items"][3] = (sent, ["\\Seen"])
+        r = self.json_of("draft", "--reply", "3", "-f", "Sent Items", "follow-up")
+        m = self.appended()
+        self.assertEqual(m["To"], "carl@example.org")
+        self.assertFalse(r["reply_to_used"])
+
+    def test_line_break_in_subject_is_refused(self):
+        code, _, err = self.run_cli("draft", "--to", "a@b.example", "--subject", "x\nBcc: evil@example.org", "b")
+        self.assertEqual(code, 1)
+        self.assertIn("bad header value", err)
+        self.assertEqual(self.fake.appended, [])
+
     def test_reply_all_skips_own_addresses(self):
         self.json_of("draft", "--reply", "5", "--all", "ok")
         m = self.appended()
@@ -354,7 +374,10 @@ class TestDraft(Base):
         self.assertEqual(self.appended()["From"], "info@utt.example")
 
     def test_reply_uses_reply_to_and_keeps_re(self):
-        self.json_of("draft", "--reply", "9", "--quote", "Paid.")
+        r = self.json_of("draft", "--reply", "9", "--quote", "Paid.")
+        self.assertTrue(r["reply_to_used"])
+        self.assertEqual(r["original_from"], "Shop <noreply@shop.example>")
+        self.assertEqual(r["original_reply_to"], "help@shop.example")
         m = self.appended()
         self.assertEqual(m["To"], "help@shop.example")
         self.assertEqual(m["Subject"], "Re: Invoice")
@@ -370,6 +393,25 @@ class TestLocal(Base):
         self.assertEqual(code, 1)
         self.assertIn("chmod 600", err)
         self.assertEqual(self.fake.calls, [])
+
+    def test_password_link_refused(self):
+        link = self.pwfile + ".link"
+        os.symlink(self.pwfile, link)
+        self.env["MAIL_PASSWORD_FILE"] = link
+        code, _, err = self.run_cli("whoami")
+        self.assertEqual(code, 1)
+        self.assertIn("not a link", err)
+
+    def test_bad_config_values(self):
+        cfg = os.path.join(self.tmp.name, "config.json")
+        for content, msg in (("[1]", "JSON object"), ('{"user": "u", "port": "x"}', "not a number"),
+                             ('{"user": "u", "aliases": "a@b"}', "list of addresses")):
+            with open(cfg, "w") as f:
+                f.write(content)
+            code, out, err = self.run_cli("whoami")
+            self.assertEqual(code, 1, content)
+            self.assertIn(msg, err)
+            self.assertNotIn("Traceback", err)
 
     def test_missing_password(self):
         os.remove(self.pwfile)
