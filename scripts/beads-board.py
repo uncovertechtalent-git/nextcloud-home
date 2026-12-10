@@ -195,6 +195,8 @@ def sync(items, dry, done_days, now=None, allow_mass_delete=False, board_def=BOA
     for issue in items:
         col = column(issue, open_ids, now, done_days)
         if col == "?":
+            if route(issue) != board_def:  # counted and reported once, on the issue's own board
+                continue
             counts["unknown status"] += 1
             actions.append("skip %s: unknown status %r" % (issue["id"], issue.get("status")))
         elif col:
@@ -333,7 +335,8 @@ def main(argv):
             return e.code
         for a in actions if verbose or len(actions) <= 40 else [a for a in actions if not a.startswith(("create card", "label "))]:
             print(("would " if dry else "did ") + a)
-        print("%s %s: %d issues in, %s" % ("plan" if dry else "done", board_def[0], len(items),
+        # "done:" starts the line: the vault's post-commit hook (house-backup.sh) greps ^done: for its log.
+        print("%s: %s, %d issues in, %s" % ("plan" if dry else "done", board_def[0], len(items),
                                          ", ".join("%s %d" % kv for kv in counts.items())))
         if bid:
             print("board id %d" % bid)

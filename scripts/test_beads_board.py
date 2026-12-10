@@ -273,6 +273,7 @@ class BeadsBoardTest(unittest.TestCase):
         rc, out, err = self.run_cli(issues)
         self.assertEqual(rc, 0, err)
         self.assertEqual(Deck.state["boards"], ["Publishing", "Beads"])
+        self.assertEqual([l.split(",")[0] for l in out.splitlines() if l.startswith("done:")], ["done: Publishing", "done: Beads"])
         pub = self.board("Publishing")
         self.assertEqual([c["title"] for c in pub["cards"].values()], ["demo-a1 · Ready task"])
         self.assertEqual(pub["stacks"][next(iter(pub["cards"].values()))["stackId"]], "Ready")
