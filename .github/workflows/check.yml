@@ -42,8 +42,8 @@ jobs:
           sudo install -m 644 pihole-pair/pihole-sync.env.example /etc/pihole-sync/sync.env
           systemd-analyze verify backup/nextcloud-backup.service backup/nextcloud-backup.timer \
             pihole-pair/pihole-sync.service pihole-pair/pihole-sync.timer
-      - name: ncctl, house-board and house-room tests
-        run: python3 -m unittest scripts/test_ncctl.py scripts/test_house_board.py scripts/test_house_room.py scripts/test_house_structure.py
+      - name: agent tool tests (ncctl, boards, room, structure, mailctl)
+        run: python3 -m unittest scripts/test_ncctl.py scripts/test_house_board.py scripts/test_house_room.py scripts/test_house_structure.py scripts/test_beads_board.py scripts/test_mailctl.py
       - name: pihole-pair tests
         run: python3 -m unittest pihole-pair/test_pihole_sync.py
       - name: lan-proxy builds, compose parses, Caddyfile and examples validate
