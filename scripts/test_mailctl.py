@@ -251,6 +251,38 @@ class TestRead(Base):
         self.assertEqual(search[2:], ("CHARSET", "UTF-8", "SINCE", "01-Dec-2026", "FROM", '"ann"', "SUBJECT"))
         self.assertEqual(self.fake.literals, ["Grüße".encode()])
 
+    def test_line_break_in_search_term_is_refused(self):
+        for term in ("a\r\nA1 STORE 1:* +FLAGS (\\Deleted)", "x\ny", "nul\0"):
+            code, _, err = self.run_cli("search", "--subject", term)
+            self.assertEqual(code, 1, term)
+            self.assertIn("line break", err)
+        self.assertFalse([c for c in self.fake.calls if c[:2] == ("UID", "SEARCH")])
+
+    def test_line_break_in_folder_is_refused(self):
+        code, _, err = self.run_cli("list", "INBOX\r\nA1 EXPUNGE")
+        self.assertEqual(code, 1)
+        self.assertIn("line break", err)
+
+    def test_server_bad_answer_exits_2(self):
+        def boom(*a):
+            raise mailctl.imaplib.IMAP4.error("UID command error: BAD [b'Error in IMAP command']")
+        self.fake.uid = boom
+        code, _, err = self.run_cli("list")
+        self.assertEqual(code, 2)
+        self.assertIn("server refused the command", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_attached_message_has_a_size(self):
+        fwd = (b"From: a@example.org\r\nTo: b@example.org\r\nSubject: Fwd\r\nMIME-Version: 1.0\r\n"
+               b"Content-Type: multipart/mixed; boundary=YY\r\n\r\n"
+               b"--YY\r\nContent-Type: text/plain\r\n\r\nsee below\r\n"
+               b"--YY\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment\r\n\r\n"
+               b"From: c@example.org\r\nSubject: inner\r\n\r\ninner text\r\n--YY--\r\n")
+        self.fake.boxes["INBOX"][12] = (fwd, [])
+        r = self.json_of("read", "12")
+        self.assertEqual(r["attachments"][0]["type"], "message/rfc822")
+        self.assertGreater(r["attachments"][0]["bytes"], 0)
+
     def test_search_needs_a_criterion(self):
         code, _, err = self.run_cli("search")
         self.assertEqual(code, 1)
@@ -400,7 +432,7 @@ class TestLocal(Base):
         self.env["MAIL_PASSWORD_FILE"] = link
         code, _, err = self.run_cli("whoami")
         self.assertEqual(code, 1)
-        self.assertIn("not a link", err)
+        self.assertIn("a link is refused", err)
 
     def test_bad_config_values(self):
         cfg = os.path.join(self.tmp.name, "config.json")

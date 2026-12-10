@@ -46,6 +46,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import sys
 import time
 from email import policy
@@ -98,17 +99,21 @@ def settings(env):
 
 
 def read_password(path):
+    # open first, without following a link, then check the file that is open
     try:
-        st = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         raise Fail(f"password file missing: {path}")
-    if not os.path.isfile(path) or os.path.islink(path):
-        raise Fail(f"password file {path} must be a regular file, not a link")
-    if st.st_uid != os.getuid():
-        raise Fail(f"password file {path} belongs to another user")
-    if st.st_mode & 0o077:
-        raise Fail(f"password file {path} can be read by others: chmod 600 it")
-    with open(path) as f:
+    except OSError as e:
+        raise Fail(f"password file {path} cannot be opened (a link is refused): {e.strerror}")
+    with os.fdopen(fd) as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise Fail(f"password file {path} must be a regular file")
+        if st.st_uid != os.getuid():
+            raise Fail(f"password file {path} belongs to another user")
+        if st.st_mode & 0o077:
+            raise Fail(f"password file {path} can be read by others: chmod 600 it")
         pw = f.read().strip()
     if not pw:
         raise Fail(f"password file is empty: {path}")
@@ -179,9 +184,16 @@ def utf7_decode(name):
     return re.sub(r"&([^-]*)-", dec, name)
 
 
+def no_breaks(value, what):
+    """A line break would end the IMAP command and start another one."""
+    if re.search(r"[\r\n\0]", value):
+        raise Fail(f"{what} must not contain a line break or NUL")
+    return value
+
+
 def q(name):
     """A folder name as an IMAP quoted string."""
-    enc = utf7_encode(name)
+    enc = utf7_encode(no_breaks(name, "a folder name"))
     return '"' + enc.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
@@ -243,6 +255,7 @@ def run_search(c, atoms=(), strings=()):
     and one non-ASCII string may go last as a UTF-8 literal."""
     args, literal = list(atoms), None
     for key, val in strings:
+        no_breaks(val, "a search term")
         try:
             val.encode("ascii")
         except UnicodeEncodeError:
@@ -398,7 +411,9 @@ def cmd_read(c, s, a, out):
     truncated = a.max_chars > 0 and len(text) > a.max_chars
     attachments = []
     for p in msg.iter_attachments():
-        payload = p.get_payload(decode=True) or b""
+        payload = p.get_payload(decode=True)
+        if payload is None:  # an attached message: count it as stored
+            payload = p.as_bytes()
         attachments.append({"name": p.get_filename(), "type": p.get_content_type(), "bytes": len(payload)})
     return {
         "uid": a.uid, "folder": a.folder,
@@ -451,9 +466,12 @@ def cmd_draft(c, s, a, body):
             subject = "Re: " + subject
         mid = _h(orig, "message-id")
         if mid:
-            m["In-Reply-To"] = mid
-            refs = (_h(orig, "references") or "").split()
-            m["References"] = " ".join(refs + [mid])
+            try:
+                m["In-Reply-To"] = mid
+                refs = (_h(orig, "references") or "").split()
+                m["References"] = " ".join(refs + [mid])
+            except ValueError as e:
+                raise Fail(f"bad header value in the original: {e}")
         if a.quote:
             text, _ = body_text(orig)
             when = _h(orig, "date") or "an earlier date"
@@ -575,6 +593,9 @@ def main(argv, env=None, connect=imap_connect, stdin=None, out=None):
         return e.code
     except (imaplib.IMAP4.abort, OSError) as e:
         sys.stderr.write(f"mailctl: connection lost: {e}\n")
+        return 2
+    except imaplib.IMAP4.error as e:  # the server called the command malformed
+        sys.stderr.write(f"mailctl: server refused the command: {e}\n")
         return 2
 
 
