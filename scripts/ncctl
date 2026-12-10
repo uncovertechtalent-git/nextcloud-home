@@ -41,7 +41,7 @@ header of a request to NC_BASE.
   ncctl mail draft --to ADDR[,ADDR] --subject TEXT [--cc ADDR] [--account ID] [--alias ID] [BODY|-]
   ncctl mail draft --reply ID [--all] [--quote] [--alias ID] [BODY|-]
                                        saves a draft in the account's Drafts folder. A reply goes
-                                       from the alias the mail was sent to; it reports the original
+                                       from the address the mail was sent to; it reports the original
                                        sender and whether Reply-To chose the recipient
   ncctl raw METHOD PATH [-H 'K: V'] [--data-binary @FILE|TEXT]   escape hatch
 
@@ -414,9 +414,9 @@ def cmd_raw(args):
 # --- mail (Nextcloud Mail, accounts delegated to the agent) ---------------
 #
 # The agent's app password could send in Mail (a delegate may do what the owner
-# may). ncctl keeps to reading and drafts, and raw refuses other Mail writes, so
-# a mistake or a steered prompt cannot send through these tools. A direct HTTP
-# call with the password still could: the line is this tool, not the credential.
+# may). ncctl keeps to reading and drafts, and raw refuses other Mail writes:
+# that stops mistakes made through these tools. An agent writing its own HTTP
+# call with the password could still send: the line is the tool, not the credential.
 
 MAIL = "/index.php/apps/mail/api"
 SPECIAL = ("inbox", "sent", "drafts", "junk", "trash", "archive")
