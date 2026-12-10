@@ -61,8 +61,8 @@ import base64
 import email.utils
 import html
 import json
-import re
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -385,6 +385,7 @@ def cmd_raw(args):
     if len(args) < 2:
         raise Fail("usage: ncctl raw METHOD PATH [-H 'K: V'] [--data-binary @FILE|TEXT]")
     method, path, rest = args[0].upper(), args[1], args[2:]
+    plain_path(path)
     if method not in ("GET", "HEAD", "PROPFIND") and mail_path(path):
         raise Fail("raw does not write to Mail: drafts go through ncctl mail draft, and sending stays with the person")
     headers, body = {}, None
@@ -433,10 +434,19 @@ def opt(rest, name, has_value=True):
     return rest[i + 1], rest[:i] + rest[i + 2:]
 
 
+def plain_path(path):
+    """Decoded until stable, lower case, no query, single slashes; . and .. refused."""
+    p = path
+    while urllib.parse.unquote(p) != p:
+        p = urllib.parse.unquote(p)
+    p = re.sub(r"/+", "/", p.lower().split("?", 1)[0])
+    if any(seg in (".", "..") for seg in p.split("/")):
+        raise Fail("a path cannot contain . or .. segments")
+    return p
+
+
 def mail_path(path):
-    p = urllib.parse.unquote(path).lower()
-    p = re.sub(r"/+", "/", p.split("?", 1)[0])
-    return "/apps/mail/" in p + "/"
+    return "/apps/mail/" in plain_path(path) + "/"
 
 
 def no_breaks(value, what):
@@ -581,6 +591,8 @@ def cmd_mail(args):
         if not 1 <= n <= 100:
             raise Fail("-n must be between 1 and 100")
         box = rest[0] if rest else None
+        if box and box.isdigit() and acct_arg is not None:
+            raise Fail("a folder id already names its account: drop --account, or give the folder by name")
         acct = None if (box and box.isdigit()) else account_id(mail_accounts(), acct_arg)
         mbox = mailbox_id(acct, box)
         q = {"mailboxId": mbox, "limit": n}
@@ -699,7 +711,16 @@ def mail_draft(rest):
     if did is None:
         raise Fail("Mail saved no draft: %r" % str(created)[:200], 2)
     # a new draft lives in Nextcloud until it is put in the account's Drafts folder on the mail server
-    api("POST", MAIL + "/drafts/move/%d" % int(did), ok=(200, 201, 202, 204))
+    try:
+        api("POST", MAIL + "/drafts/move/%d" % int(did), ok=(200, 201, 202, 204))
+    except Fail as e:
+        # remove the half-made draft, so that a second try does not leave two
+        try:
+            api("DELETE", MAIL + "/drafts/%d" % int(did))
+        except Fail:
+            raise Fail("the draft could not be put in the Drafts folder (%s), and removing it failed too: "
+                       "Mail still holds draft %d" % (e, int(did)), 2)
+        raise Fail("the draft could not be put in the Drafts folder and was removed again: %s" % e, 2)
     sender = acct_doc.get("emailAddress")
     for al in acct_doc.get("aliases") or []:
         if alias_arg is not None and al.get("id") == int(alias_arg):

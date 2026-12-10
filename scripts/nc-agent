@@ -12,12 +12,37 @@ usage="usage: nc-agent METHOD PATH [curl options]"
 method=${1:?$usage}; rpath=${2:?$usage}; shift 2
 case "$rpath" in /*) ;; *) echo "the path must start with /" >&2; exit 64 ;; esac
 # Mail: read only here. Drafts go through `ncctl mail draft`; sending stays with the person.
-# This stops mistakes, not intent: the app password itself could still send.
-lc_method=$(printf %s "$method" | tr '[:lower:]' '[:upper:]')
-if printf '%s\n' "$rpath" "$@" | tr '[:upper:]' '[:lower:]' | grep -q 'apps/mail'; then
-  case "$lc_method" in GET|HEAD) ;; *) echo "nc-agent does not write to Mail" >&2; exit 64 ;; esac
+# This stops mistakes through this wrapper, not intent: the app password itself could still send.
+# Options that could hide where a request goes or what it does are refused outright.
+for a in "$@"; do
+  case "$a" in
+    -K|-K*|--config|--config=*|--next|-:|--path-as-is|--request-target|--request-target=*|--url|--url=*)
+      echo "nc-agent: curl option $a is not allowed here" >&2; exit 64 ;;
+  esac
+done
+# Decode the path and every argument until stable; refuse . and .. segments; find Mail.
+verdict=$(python3 -I - "$rpath" "$@" <<'PY'
+import re, sys, urllib.parse
+out = ""
+for a in sys.argv[1:]:
+    p = a
+    while urllib.parse.unquote(p) != p:
+        p = urllib.parse.unquote(p)
+    p = re.sub(r"/+", "/", p.lower().split("?", 1)[0])
+    if any(seg in (".", "..") for seg in p.split("/")):
+        out = "dots"
+        break
+    if "/apps/mail/" in p + "/":
+        out = "mail"
+print(out)
+PY
+)
+if [ "$verdict" = dots ]; then echo "nc-agent: . and .. segments are not allowed" >&2; exit 64; fi
+if [ "$verdict" = mail ]; then
+  method_uc=$(printf %s "$method" | tr '[:lower:]' '[:upper:]')
+  case "$method_uc" in GET|HEAD) ;; *) echo "nc-agent does not write to Mail" >&2; exit 64 ;; esac
   for a in "$@"; do
-    case "$a" in -X|--request|-X*|--request=*|-d|--data*|-F|--form*|-T|--upload-file)
+    case "$a" in -X|-X*|--request|--request=*|-d|-d*|--data*|-F|-F*|--form*|-T|-T*|--upload-file*|--json*)
       echo "nc-agent does not write to Mail" >&2; exit 64 ;; esac
   done
 fi

@@ -58,6 +58,7 @@ class Fake(BaseHTTPRequestHandler):
     every = []  # all requests of the current test, across run_cli calls
     accounts = [ACCOUNT]
     cached = {11, 13, 14, 21}
+    move_fails = False
 
     def log_message(self, *a):
         pass
@@ -108,7 +109,11 @@ class Fake(BaseHTTPRequestHandler):
         if m == "POST" and p == MAIL + "/drafts":
             return self._send(201, {"status": "success", "data": {"id": 555}})
         if m == "POST" and p == MAIL + "/drafts/move/555":
+            if Fake.move_fails:
+                return self._send(500, {"status": "error", "data": "Could not move draft to IMAP"})
             return self._send(202, {"status": "success", "data": "Message moved to IMAP"})
+        if m == "DELETE" and p == MAIL + "/drafts/555":
+            return self._send(200, {"status": "success"})
         return self._send(404, {})
 
     do_GET = do_POST = do_PUT = do_DELETE = _handle
@@ -133,10 +138,13 @@ class MailTest(unittest.TestCase):
         Fake.accounts = [ACCOUNT]
         Fake.cached = {11, 13, 14, 21}
         Fake.every = []
+        Fake.move_fails = False
 
     def tearDown(self):
         writes = [(m, p) for m, p in Fake.every if m != "GET"]
         allowed = {("POST", MAIL + "/drafts"), ("POST", MAIL + "/drafts/move/555"), ("POST", MAIL + "/mailboxes/12/sync")}
+        if Fake.move_fails:  # only then may the half-made draft be removed
+            allowed.add(("DELETE", MAIL + "/drafts/555"))
         self.assertTrue(set(writes) <= allowed, writes)
 
     def run_cli(self, *args, stdin=None):
@@ -338,6 +346,45 @@ class MailTest(unittest.TestCase):
             self.assertIn(b"does not write to Mail", p.stderr)
         p = subprocess.run([sys.executable, "-I", SCRIPT, "raw", "GET", MAIL + "/accounts"], capture_output=True, env=env, timeout=30)
         self.assertEqual(p.returncode, 0)
+
+    def test_failed_move_removes_the_draft(self):
+        Fake.move_fails = True
+        rc, _, err = self.run_cli("draft", "--to", "a@b.example", "--subject", "S", "x")
+        self.assertEqual(rc, 2)
+        self.assertIn("removed again", err)
+        self.assertIn(("DELETE", MAIL + "/drafts/555"), Fake.every)
+
+    def test_folder_id_with_account_refused(self):
+        rc, _, err = self.run_cli("list", "13", "--account", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("folder id already names its account", err)
+
+    def test_raw_refuses_dot_segments(self):
+        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.server.server_port, NC_PASSWORD_FILE=self.pw)
+        for path in ("/index.php/apps/x/../mail/api/drafts", "/index.php/apps/x/%2e%2e/mail/api/drafts", "/a/./b"):
+            p = subprocess.run([sys.executable, "-I", SCRIPT, "raw", "POST", path], capture_output=True, env=env, timeout=30)
+            self.assertEqual(p.returncode, 1, path)
+        p = subprocess.run([sys.executable, "-I", SCRIPT, "raw", "POST", "/index.php/apps/m%2561il/api/drafts"], capture_output=True, env=env, timeout=30)
+        self.assertIn(b"does not write to Mail", p.stderr)
+
+    def test_nc_agent_guard(self):
+        script = os.path.join(os.path.dirname(SCRIPT), "nc-agent")
+        env = dict(os.environ, NC_AGENT_BASE="http://127.0.0.1:9")  # nothing listens: allowed calls fail later, not with 64
+        refused = [["POST", MAIL + "/outbox/1/send"],
+                   ["GET", MAIL + "/accounts", "-X", "POST"],
+                   ["GET", MAIL + "/accounts", "--json", "{}"],
+                   ["GET", "/ocs/v2.php/cloud/user", "http://127.0.0.1:8380" + MAIL + "/outbox/1/send", "-d", "x"],
+                   ["POST", "/index.php/apps/x/../mail/api/drafts"],
+                   ["POST", "/index.php/apps/m%61il/api/drafts"],
+                   ["GET", "/ocs/v2.php/cloud/user", "-K", "/tmp/cfg"],
+                   ["GET", "/ocs/v2.php/cloud/user", "--next"],
+                   ["GET", "/ocs/v2.php/cloud/user", "--path-as-is"]]
+        for args in refused:
+            p = subprocess.run(["bash", script, *args], capture_output=True, env=env, timeout=30)
+            self.assertEqual(p.returncode, 64, (args, p.stderr))
+        for args in (["GET", MAIL + "/accounts"], ["PUT", "/remote.php/dav/files/agent/a%20b.txt"]):
+            p = subprocess.run(["bash", script, *args], capture_output=True, env=env, timeout=30)
+            self.assertNotEqual(p.returncode, 64, (args, p.stderr))
 
     def test_no_change_commands(self):
         for sub in ("send", "delete", "move", "flag"):
