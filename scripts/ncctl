@@ -528,8 +528,9 @@ def html_to_text(s):
 
 
 def plain_to_editor_html(text):
-    """The Mail composer reads editorBody as HTML: a plain body sent as is loses every line break
-    when the draft is opened. One <p> per paragraph (blank-line separated), <br> per line break."""
+    """Mail reopens a draft from the IMAP Drafts folder, and a plain-text draft opens there as one
+    run-on line. Drafts go in as HTML, the way Mail writes its own: one <p> per paragraph
+    (blank-line separated), <br> per line break, text escaped."""
     blocks = [b.strip("\n") for b in re.split(r"\n[ \t]*\n", text.replace("\r\n", "\n"))]
     return "".join("<p>%s</p>" % html.escape(b).replace("\n", "<br>") for b in blocks if b.strip())
 
@@ -708,8 +709,9 @@ def mail_draft(rest):
         raise Fail("the draft has no recipient")
     if alias_arg is not None and int(alias_arg) not in [al.get("id") for al in acct_doc.get("aliases") or []]:
         raise Fail("no alias %s on account %d (ncctl mail accounts lists them)" % (alias_arg, acct))
-    payload = {"accountId": acct, "subject": subject, "bodyPlain": body, "bodyHtml": None, "editorBody": plain_to_editor_html(body),
-               "isHtml": False, "smimeSign": False, "smimeEncrypt": False, "to": to, "cc": cc, "bcc": [],
+    body_html = plain_to_editor_html(body)
+    payload = {"accountId": acct, "subject": subject, "bodyPlain": body, "bodyHtml": body_html, "editorBody": body_html,
+               "isHtml": True, "smimeSign": False, "smimeEncrypt": False, "to": to, "cc": cc, "bcc": [],
                "attachments": [], "aliasId": int(alias_arg) if alias_arg is not None else None,
                "inReplyToMessageId": in_reply_to}
     created = api("POST", MAIL + "/drafts", payload)

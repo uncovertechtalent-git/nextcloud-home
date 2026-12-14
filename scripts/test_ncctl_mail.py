@@ -248,8 +248,8 @@ class MailTest(unittest.TestCase):
         d = self.draft_payload()
         self.assertEqual(d["accountId"], 1)
         self.assertEqual(d["to"], [{"label": "Ann", "email": "ann@example.org"}, {"label": "bob@example.org", "email": "bob@example.org"}])
-        self.assertEqual((d["subject"], d["bodyPlain"], d["isHtml"], d["aliasId"]), ("Offer", "Hi Ann", False, None))
-        self.assertEqual(d["editorBody"], "<p>Hi Ann</p>")
+        self.assertEqual((d["subject"], d["bodyPlain"], d["isHtml"], d["aliasId"]), ("Offer", "Hi Ann", True, None))
+        self.assertEqual((d["bodyHtml"], d["editorBody"]), ("<p>Hi Ann</p>", "<p>Hi Ann</p>"))
         self.assertIsNone(d["inReplyToMessageId"])
         self.assertEqual((r["saved"], r["from"], r["folder"]), (True, "stefan@utt.example", "Drafts"))
 
@@ -261,13 +261,15 @@ class MailTest(unittest.TestCase):
         self.assertEqual(r["from"], "info@utt.example")
 
     def test_draft_editor_body_keeps_paragraphs_and_escapes(self):
-        # the composer reads editorBody as HTML: without <p> and <br> a draft opens as one run-on line
+        # Mail reopens a draft from the IMAP Drafts folder: a plain-text draft opens as one run-on line,
+        # so the draft is HTML (as Mail writes its own) with the plain text kept beside it
         body = "Hi Sarah,\n\nPoint 1 <a> & b.\nSecond line.\n\n\nBest,\nStefan\n"
         self.ok("draft", "--to", "a@b.example", "--subject", "S", "-", stdin=body.encode())
         d = self.draft_payload()
         self.assertEqual(d["bodyPlain"], body)
         self.assertEqual(d["editorBody"],
                          "<p>Hi Sarah,</p><p>Point 1 &lt;a&gt; &amp; b.<br>Second line.</p><p>Best,<br>Stefan</p>")
+        self.assertEqual((d["bodyHtml"], d["isHtml"]), (d["editorBody"], True))
 
     def test_draft_refusals(self):
         for args in (("--to", "a@b.example", "body"),                       # no subject
