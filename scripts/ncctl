@@ -40,9 +40,11 @@ header of a request to NC_BASE.
   ncctl mail read ID [--max-chars N]   one message: headers, text, attachment list
   ncctl mail draft --to ADDR[,ADDR] --subject TEXT [--cc ADDR] [--account ID] [--alias ID] [BODY|-]
   ncctl mail draft --reply ID [--all] [--quote] [--alias ID] [BODY|-]
-                                       saves a draft in the account's Drafts folder. A reply goes
-                                       from the address the mail was sent to; it reports the original
-                                       sender and whether Reply-To chose the recipient
+                                       saves a draft in the account's Drafts folder, as HTML with
+                                       the plain text beside it (leading spaces collapse in the HTML
+                                       part). A reply goes from the address the mail was sent to; it
+                                       reports the original sender and whether Reply-To chose the
+                                       recipient
   ncctl raw METHOD PATH [-H 'K: V'] [--data-binary @FILE|TEXT]   escape hatch
 
 Mail: the account owner delegates an account to the agent in Nextcloud Mail

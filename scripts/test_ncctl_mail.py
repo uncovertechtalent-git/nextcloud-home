@@ -271,6 +271,10 @@ class MailTest(unittest.TestCase):
                          "<p>Hi Sarah,</p><p>Point 1 &lt;a&gt; &amp; b.<br>Second line.</p><p>Best,<br>Stefan</p>")
         self.assertEqual((d["bodyHtml"], d["isHtml"]), (d["editorBody"], True))
 
+    def test_draft_body_with_crlf(self):
+        self.ok("draft", "--to", "a@b.example", "--subject", "S", "-", stdin=b"a\r\n\r\nb\r\nc")
+        self.assertEqual(self.draft_payload()["editorBody"], "<p>a</p><p>b<br>c</p>")
+
     def test_empty_reply_stays_plain(self):
         self.ok("draft", "--reply", "101")
         d = self.draft_payload()
