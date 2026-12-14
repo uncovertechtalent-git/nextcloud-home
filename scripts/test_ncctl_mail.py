@@ -249,6 +249,7 @@ class MailTest(unittest.TestCase):
         self.assertEqual(d["accountId"], 1)
         self.assertEqual(d["to"], [{"label": "Ann", "email": "ann@example.org"}, {"label": "bob@example.org", "email": "bob@example.org"}])
         self.assertEqual((d["subject"], d["bodyPlain"], d["isHtml"], d["aliasId"]), ("Offer", "Hi Ann", False, None))
+        self.assertEqual(d["editorBody"], "<p>Hi Ann</p>")
         self.assertIsNone(d["inReplyToMessageId"])
         self.assertEqual((r["saved"], r["from"], r["folder"]), (True, "stefan@utt.example", "Drafts"))
 
@@ -256,7 +257,17 @@ class MailTest(unittest.TestCase):
         r = self.ok("draft", "--to", "a@b.example", "--subject", "S", "--alias", "7", "-", stdin=b"line one\nline two\n")
         d = self.draft_payload()
         self.assertEqual((d["aliasId"], d["bodyPlain"]), (7, "line one\nline two\n"))
+        self.assertEqual(d["editorBody"], "<p>line one<br>line two</p>")
         self.assertEqual(r["from"], "info@utt.example")
+
+    def test_draft_editor_body_keeps_paragraphs_and_escapes(self):
+        # the composer reads editorBody as HTML: without <p> and <br> a draft opens as one run-on line
+        body = "Hi Sarah,\n\nPoint 1 <a> & b.\nSecond line.\n\n\nBest,\nStefan\n"
+        self.ok("draft", "--to", "a@b.example", "--subject", "S", "-", stdin=body.encode())
+        d = self.draft_payload()
+        self.assertEqual(d["bodyPlain"], body)
+        self.assertEqual(d["editorBody"],
+                         "<p>Hi Sarah,</p><p>Point 1 &lt;a&gt; &amp; b.<br>Second line.</p><p>Best,<br>Stefan</p>")
 
     def test_draft_refusals(self):
         for args in (("--to", "a@b.example", "body"),                       # no subject
@@ -299,6 +310,8 @@ class MailTest(unittest.TestCase):
         self.assertEqual(d["aliasId"], 8)
         self.assertTrue(d["bodyPlain"].startswith("Paid.\n\nOn "))
         self.assertIn("> Your invoice & receipt", d["bodyPlain"])
+        self.assertTrue(d["editorBody"].startswith("<p>Paid.</p><p>On "))
+        self.assertIn("&gt; Your invoice &amp; receipt", d["editorBody"])
         self.assertTrue(r["reply_to_used"])
         self.assertEqual(r["original_reply_to"], ["help@shop.example"])
         self.assertEqual(r["from"], "s@other.example")
