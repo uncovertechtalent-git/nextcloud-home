@@ -709,9 +709,9 @@ def mail_draft(rest):
         raise Fail("the draft has no recipient")
     if alias_arg is not None and int(alias_arg) not in [al.get("id") for al in acct_doc.get("aliases") or []]:
         raise Fail("no alias %s on account %d (ncctl mail accounts lists them)" % (alias_arg, acct))
-    body_html = plain_to_editor_html(body)
-    payload = {"accountId": acct, "subject": subject, "bodyPlain": body, "bodyHtml": body_html, "editorBody": body_html,
-               "isHtml": True, "smimeSign": False, "smimeEncrypt": False, "to": to, "cc": cc, "bcc": [],
+    body_html = plain_to_editor_html(body)  # "" for an empty body: that draft stays plain text, as before
+    payload = {"accountId": acct, "subject": subject, "bodyPlain": body, "bodyHtml": body_html or None,
+               "editorBody": body_html, "isHtml": bool(body_html), "smimeSign": False, "smimeEncrypt": False, "to": to, "cc": cc, "bcc": [],
                "attachments": [], "aliasId": int(alias_arg) if alias_arg is not None else None,
                "inReplyToMessageId": in_reply_to}
     created = api("POST", MAIL + "/drafts", payload)

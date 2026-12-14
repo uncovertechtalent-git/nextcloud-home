@@ -271,6 +271,11 @@ class MailTest(unittest.TestCase):
                          "<p>Hi Sarah,</p><p>Point 1 &lt;a&gt; &amp; b.<br>Second line.</p><p>Best,<br>Stefan</p>")
         self.assertEqual((d["bodyHtml"], d["isHtml"]), (d["editorBody"], True))
 
+    def test_empty_reply_stays_plain(self):
+        self.ok("draft", "--reply", "101")
+        d = self.draft_payload()
+        self.assertEqual((d["bodyPlain"], d["bodyHtml"], d["editorBody"], d["isHtml"]), ("", None, "", False))
+
     def test_draft_refusals(self):
         for args in (("--to", "a@b.example", "body"),                       # no subject
                      ("--to", "not-an-address", "--subject", "s"),          # bad address
