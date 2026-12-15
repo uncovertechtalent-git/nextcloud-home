@@ -47,7 +47,8 @@ header of a request to NC_BASE.
                                        Reply-To chose the recipient
       --replace ID                     either form: the new draft takes the place of draft ID, which
                                        goes to Trash. Read ID first: the new text replaces all of it
-  ncctl mail draft-delete ID [ID ...]  moves drafts to the account's Trash folder
+  ncctl mail draft-delete ID [ID ...] [--account ID]
+                                       moves drafts to the account's Trash folder
   ncctl raw METHOD PATH [-H 'K: V'] [--data-binary @FILE|TEXT]   escape hatch
 
 Mail: the account owner delegates an account to the agent in Nextcloud Mail
@@ -71,6 +72,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -526,26 +528,33 @@ def mailbox_id(acct, wanted):
     raise Fail("no folder %r in account %d (ncctl mail mailboxes lists them)" % (wanted, acct))
 
 
-def role_box(acct, role):
-    """The folder the account uses as drafts, trash and so on, by its role. A folder that only has the name does not count."""
-    for b in mailboxes(acct):
-        if str(b.get("specialRole") or "").lower() == role or role in [str(x).lower() for x in b.get("specialUse") or []]:
-            return b["databaseId"]
+def set_box(acct_doc, role):
+    """The folder an account uses as drafts or trash: the one in its settings (Mail saves drafts there, and moves
+    deleted mail there), and it must carry that role on the mail server too. None if either is missing or they differ."""
+    box = acct_doc.get(role + "MailboxId")
+    for b in mailboxes(acct_doc.get("accountId", acct_doc.get("id"))) if box is not None else []:
+        if b["databaseId"] == box and (str(b.get("specialRole") or "").lower() == role or role in [str(x).lower() for x in b.get("specialUse") or []]):
+            return box
     return None
 
 
-def refresh(mbox):
+def refresh(mbox, limit=45):
     """Ask Mail to read a folder on the mail server again; no mail changes. By itself Mail does that for the
-    inbox only: other folders stay as they were when a person last opened them."""
-    init = False
-    for _ in range(10):
+    inbox only: other folders stay as they were when a person last opened them. 202 means that the reading is
+    not finished: ask again after a pause, for at most limit seconds."""
+    init, pause, end = False, 0.5, time.monotonic() + limit
+    while True:
         body = json.dumps({"ids": [], "init": init, "sortOrder": "newest"}).encode()
         status, _data = request("POST", MAIL + "/mailboxes/%d/sync" % mbox, body, {"Content-Type": "application/json"}, ok=(200, 202, 428))
         if status == 200:
             return
-        if status == 428:  # never read so far: a first sync caches it
+        if status == 428 and not init:  # never read so far: a first sync caches it
             init = True
-    raise Fail("Mail did not finish reading folder %d on the mail server" % mbox, 2)
+            continue
+        if time.monotonic() + pause > end:
+            raise Fail("Mail did not finish reading folder %d on the mail server" % mbox, 2)
+        time.sleep(pause)
+        pause = min(pause * 2, 4)
 
 
 def folder_messages(mbox, n, filt=None):
@@ -559,15 +568,17 @@ def folder_messages(mbox, n, filt=None):
 
 def find_drafts(ids, acct_arg=None):
     """The drafts with these ids, checked against the mail server now. Refuses an id that is gone or is not a
-    draft, and an account without a Trash folder of its own, where a delete would be final."""
+    draft, and an account whose settings name no separate Trash folder, where a delete would be final."""
     accts = mail_accounts()
-    wanted = [account_id(accts, acct_arg)] if acct_arg is not None else [a.get("accountId", a.get("id")) for a in accts]
+    if acct_arg is not None:
+        only = account_id(accts, acct_arg)
+        accts = [a for a in accts if a.get("accountId", a.get("id")) == only]
     boxes = {}
-    for aid in wanted:
-        box = role_box(aid, "drafts")
+    for a in accts:
+        box = set_box(a, "drafts")
         if box is not None:
             refresh(box)
-            boxes[box] = aid
+            boxes[box] = a
     out = []
     for i in ids:
         try:
@@ -580,9 +591,10 @@ def find_drafts(ids, acct_arg=None):
         box = env.get("mailboxId") if isinstance(env, dict) else None
         if box not in boxes:
             raise Fail("message %d is not in a Drafts folder: only drafts can be replaced or deleted" % i)
-        if role_box(boxes[box], "trash") in (None, box):
-            raise Fail("account %d has no Trash folder, so deleting draft %d would be final: nothing was changed" % (boxes[box], i))
-        out.append(dict(env, id=i, account=boxes[box]))
+        acct = boxes[box].get("accountId", boxes[box].get("id"))
+        if set_box(boxes[box], "trash") in (None, box):
+            raise Fail("account %d has no separate Trash folder in its settings, so deleting draft %d could be final: nothing was changed" % (acct, i))
+        out.append(dict(env, id=i, account=acct))
     return out
 
 
@@ -799,12 +811,10 @@ def mail_draft(rest):
                "inReplyToMessageId": in_reply_to}
     old = None
     if replace is not None:
-        old = find_drafts([int(replace)])[0]
-        if old["account"] != acct:
-            raise Fail("draft %d belongs to account %d, the new one to account %d" % (old["id"], old["account"], acct))
+        old = find_drafts([int(replace)], acct)[0]  # in the same account as the new one
         if mail_message(old["id"]).get("attachments"):
             raise Fail("draft %d has attachments, and the new draft would lose them: edit it in the mail client" % old["id"])
-    box, before = role_box(acct, "drafts"), None
+    box, before = set_box(acct_doc, "drafts"), None
     if box is not None:
         try:
             refresh(box)

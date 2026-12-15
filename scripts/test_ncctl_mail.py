@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -20,6 +21,7 @@ SECRET = "test-app-password-not-real"
 MAIL = "/index.php/apps/mail/api"
 
 ACCOUNT = {"accountId": 1, "emailAddress": "stefan@utt.example", "name": "Stefan C", "isDelegated": True,
+           "draftsMailboxId": 12, "trashMailboxId": 15,
            "aliases": [{"id": 7, "alias": "info@utt.example", "name": "UTT"},
                        {"id": 8, "alias": "s@other.example", "name": "Stefan"}]}
 SECOND = {"accountId": 2, "emailAddress": "home@else.example", "name": "Home", "isDelegated": True, "aliases": []}
@@ -253,8 +255,10 @@ class MailTest(unittest.TestCase):
 
     def test_list_waits_for_an_unfinished_sync(self):
         Fake.sync_answers = [202, 202]
+        start = time.monotonic()
         self.ok("list")
         self.assertEqual(len([1 for _, p, _, _ in Fake.log if p.endswith("/sync")]), 3)
+        self.assertGreater(time.monotonic() - start, 1.4)  # pauses of 0.5 and 1 second
 
     def test_list_still_answers_when_the_refresh_fails(self):
         Fake.sync_answers = [503]
@@ -570,15 +574,42 @@ class MailTest(unittest.TestCase):
         self.assertIn("draft 302 could not be deleted", err)
         self.assertIn("already in Trash: [301]", err)
 
-    def test_delete_needs_a_trash_folder(self):
+    def test_delete_needs_a_separate_trash_folder_in_the_settings(self):
+        # Mail moves a deleted message to the folder in the account's settings, and deletes for good when it is there already
         self.drafts()
-        trash = BOXES[1].pop()
-        try:
-            rc, _, err = self.run_cli("draft-delete", "301")
-        finally:
-            BOXES[1].append(trash)
+        for trash in (None, 12, 14, 999):  # none set, the Drafts folder itself, a folder without the role, a folder that is gone
+            Fake.accounts = [dict(ACCOUNT, trashMailboxId=trash)]
+            for args in (("draft-delete", "301"), ("draft", "--reply", "101", "--replace", "301", "x")):
+                rc, _, err = self.run_cli(*args)
+                self.assertEqual((rc, self.deletes()), (1, []), (trash, args))
+                self.assertIn("no separate Trash folder", err)
+        self.assertNotIn(("POST", MAIL + "/drafts"), Fake.every)
+
+    def test_delete_refuses_a_folder_that_is_drafts_and_trash_at_once(self):
+        self.drafts()
+        Fake.accounts = [dict(ACCOUNT, trashMailboxId=12)]
+        drafts = BOXES[1][1]
+        self.addCleanup(drafts.update, specialUse=["drafts"])
+        drafts["specialUse"] = ["drafts", "trash"]
+        rc, _, err = self.run_cli("draft-delete", "301")
         self.assertEqual((rc, self.deletes()), (1, []))
-        self.assertIn("would be final", err)
+        self.assertIn("no separate Trash folder", err)
+
+    def test_the_drafts_folder_is_the_one_in_the_settings(self):
+        self.drafts(m305=a_draft(305, "In another folder", mailboxId=14))
+        for drafts in (None, 14):  # 14 is set, but is no Drafts folder on the mail server
+            Fake.accounts = [dict(ACCOUNT, draftsMailboxId=drafts)]
+            for mid in ("301", "305"):
+                rc, _, err = self.run_cli("draft-delete", mid)
+                self.assertEqual((rc, self.deletes()), (1, []), (drafts, mid))
+                self.assertIn("not in a Drafts folder", err)
+
+    def test_delete_in_a_named_account(self):
+        self.drafts()
+        Fake.accounts = [ACCOUNT, SECOND]
+        self.may_trash = {301}
+        self.assertEqual(self.run_cli("draft-delete", "301", "--account", "2")[0], 1)
+        self.assertEqual(self.ok("draft-delete", "301", "--account", "1")["deleted"][0]["id"], 301)
 
     def test_delete_and_replace_refuse_bad_ids(self):
         for args in (("draft-delete",), ("draft-delete", "x"), ("draft-delete", "-1"), ("draft-delete", "1/../2"),
