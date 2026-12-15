@@ -1,8 +1,9 @@
 """Tests for `ncctl mail` against a fake Nextcloud Mail.
 
 Run:  python3 -m unittest scripts/test_ncctl_mail.py
-No network, no Nextcloud needed. Every test also checks that the only writes
-are the two draft calls (create, then put in the Drafts folder).
+No network, no Nextcloud needed. Every test also checks its writes: creating a
+draft and putting it in the Drafts folder, reading a folder again, and, only in
+the tests that name the drafts they remove, moving those drafts to Trash.
 """
 import json
 import os
@@ -25,7 +26,8 @@ SECOND = {"accountId": 2, "emailAddress": "home@else.example", "name": "Home", "
 BOXES = {1: [{"databaseId": 11, "name": "INBOX", "displayName": "INBOX", "specialRole": "inbox", "specialUse": ["inbox"], "unread": 3},
              {"databaseId": 12, "name": "Drafts", "displayName": "Drafts", "specialRole": "drafts", "specialUse": ["drafts"], "unread": 0},
              {"databaseId": 13, "name": "Sent", "displayName": "Sent", "specialRole": "sent", "specialUse": ["sent"], "unread": 0},
-             {"databaseId": 14, "name": "Projects/Acme", "displayName": "Projects/Acme", "specialRole": None, "specialUse": [], "unread": 1}],
+             {"databaseId": 14, "name": "Projects/Acme", "displayName": "Projects/Acme", "specialRole": None, "specialUse": [], "unread": 1},
+             {"databaseId": 15, "name": "Trash", "displayName": "Trash", "specialRole": "trash", "specialUse": ["trash"], "unread": 0}],
          2: [{"databaseId": 21, "name": "INBOX", "displayName": "INBOX", "specialRole": "inbox", "specialUse": ["inbox"], "unread": 0}]}
 
 ANN = {"label": "Ann Example", "email": "ann@example.org"}
@@ -53,12 +55,23 @@ MESSAGES = {
 }
 
 
+def a_draft(mid, subject, **more):
+    return dict({"id": mid, "mailboxId": 12, "subject": subject, "dateInt": 1796800000 + mid,
+                 "from": [{"label": "Stefan C", "email": "stefan@utt.example"}], "to": [ANN], "cc": [], "replyTo": [],
+                 "messageId": "<d%d@utt.example>" % mid, "hasHtmlBody": True, "body": "<p>old text</p>", "attachments": []}, **more)
+
+
 class Fake(BaseHTTPRequestHandler):
     log = []
     every = []  # all requests of the current test, across run_cli calls
     accounts = [ACCOUNT]
     cached = {11, 13, 14, 21}
     move_fails = False
+    server_side = {}     # drafts on the mail server that Mail has not read yet
+    gone = set()         # drafts Mail still lists, already gone from the mail server
+    shows_new = True     # a saved draft turns up in the folder at the next refresh
+    sync_answers = []    # status codes to give before a sync succeeds
+    delete_fails = set()
 
     def log_message(self, *a):
         pass
@@ -97,20 +110,43 @@ class Fake(BaseHTTPRequestHandler):
             return self._send(200, out[: int(q.get("limit", 20))])
         if m == "GET" and p.startswith(MAIL + "/messages/"):
             mid = int(p.rsplit("/", 1)[1])
-            return self._send(200, {"databaseId": mid, "mailboxId": MESSAGES[mid]["mailboxId"]})
+            if mid not in MESSAGES:
+                return self._send(403, [])
+            x = MESSAGES[mid]
+            return self._send(200, {"databaseId": mid, "mailboxId": x["mailboxId"], "subject": x["subject"], "to": x["to"], "dateInt": x["dateInt"]})
+        if m == "DELETE" and p.startswith(MAIL + "/messages/"):
+            mid = int(p.rsplit("/", 1)[1])
+            if mid in Fake.delete_fails:
+                return self._send(500, {"message": "imap says no"})
+            MESSAGES[mid]["mailboxId"] = 15
+            return self._send(200, [])
         if m == "GET" and p.startswith("/ocs/v2.php/apps/mail/message/"):
             mid = int(p.rsplit("/", 1)[1])
             if mid not in MESSAGES:
                 return self._send(404, {"ocs": {"data": "Account not found."}})
             return self._send(200, {"ocs": {"meta": {"status": "ok"}, "data": MESSAGES[mid]}})
         if m == "POST" and p.startswith(MAIL + "/mailboxes/") and p.endswith("/sync"):
-            Fake.cached.add(int(p.split("/")[-2]))
+            box = int(p.split("/")[-2])
+            if Fake.sync_answers:
+                return self._send(Fake.sync_answers.pop(0), [])
+            if box not in Fake.cached:
+                if not json.loads(body)["init"]:
+                    return self._send(428, [])
+                Fake.cached.add(box)
+            if box == 12:
+                MESSAGES.update(Fake.server_side)
+                Fake.server_side = {}
+                for mid in Fake.gone:
+                    MESSAGES.pop(mid, None)
             return self._send(200, {"newMessages": [], "changedMessages": [], "vanishedMessages": []})
         if m == "POST" and p == MAIL + "/drafts":
             return self._send(201, {"status": "success", "data": {"id": 555}})
         if m == "POST" and p == MAIL + "/drafts/move/555":
             if Fake.move_fails:
                 return self._send(500, {"status": "error", "data": "Could not move draft to IMAP"})
+            if Fake.shows_new:
+                made = [json.loads(b) for mm, pp, _, b in Fake.log if mm == "POST" and pp == MAIL + "/drafts"][-1]
+                Fake.server_side = {900: a_draft(900, made["subject"], to=made["to"], body=made["bodyHtml"] or "")}
             return self._send(202, {"status": "success", "data": "Message moved to IMAP"})
         if m == "DELETE" and p == MAIL + "/drafts/555":
             return self._send(200, {"status": "success"})
@@ -139,10 +175,17 @@ class MailTest(unittest.TestCase):
         Fake.cached = {11, 13, 14, 21}
         Fake.every = []
         Fake.move_fails = False
+        Fake.server_side, Fake.gone, Fake.sync_answers, Fake.delete_fails = {}, set(), [], set()
+        Fake.shows_new = True
+        self.may_trash = set()  # the drafts this test removes
+        keep = {k: dict(v) for k, v in MESSAGES.items()}
+        self.addCleanup(lambda: (MESSAGES.clear(), MESSAGES.update(keep)))
 
     def tearDown(self):
         writes = [(m, p) for m, p in Fake.every if m != "GET"]
-        allowed = {("POST", MAIL + "/drafts"), ("POST", MAIL + "/drafts/move/555"), ("POST", MAIL + "/mailboxes/12/sync")}
+        allowed = {("POST", MAIL + "/drafts"), ("POST", MAIL + "/drafts/move/555")}
+        allowed |= {("POST", MAIL + "/mailboxes/%d/sync" % b["databaseId"]) for bs in BOXES.values() for b in bs}
+        allowed |= {("DELETE", MAIL + "/messages/%d" % i) for i in self.may_trash}
         if Fake.move_fails:  # only then may the half-made draft be removed
             allowed.add(("DELETE", MAIL + "/drafts/555"))
         self.assertTrue(set(writes) <= allowed, writes)
@@ -185,7 +228,7 @@ class MailTest(unittest.TestCase):
         self.assertFalse(r[0]["seen"])
         self.assertTrue(r[0]["attachments"])
         q = [q for m, p, q, _ in Fake.log if p == MAIL + "/messages"][0]
-        self.assertEqual(q, {"mailboxId": "11", "limit": "20"})
+        self.assertEqual(q, {"mailboxId": "11", "limit": "20", "view": "singleton"})  # every message, not one per conversation
 
     def test_list_by_name_role_and_id(self):
         self.ok("list", "sent")
@@ -199,9 +242,25 @@ class MailTest(unittest.TestCase):
         r = self.ok("list", "drafts")
         self.assertEqual(r, [])
         calls = [(m, p) for m, p, _, _ in Fake.log if p.startswith(MAIL + "/m")]
-        self.assertEqual(calls[-3:], [("GET", MAIL + "/messages"), ("POST", MAIL + "/mailboxes/12/sync"), ("GET", MAIL + "/messages")])
-        sync = [json.loads(b) for m, p, _, b in Fake.log if p.endswith("/sync")][0]
-        self.assertTrue(sync["init"])
+        sync = ("POST", MAIL + "/mailboxes/12/sync")
+        self.assertEqual(calls[-3:], [sync, sync, ("GET", MAIL + "/messages")])
+        self.assertEqual([json.loads(b)["init"] for m, p, _, b in Fake.log if p.endswith("/sync")], [False, True])
+
+    def test_list_reads_the_folder_again_first(self):
+        Fake.cached.add(12)
+        Fake.server_side = {301: a_draft(301, "Saved a minute ago")}
+        self.assertEqual([m["id"] for m in self.ok("list", "drafts")], [301])
+
+    def test_list_waits_for_an_unfinished_sync(self):
+        Fake.sync_answers = [202, 202]
+        self.ok("list")
+        self.assertEqual(len([1 for _, p, _, _ in Fake.log if p.endswith("/sync")]), 3)
+
+    def test_list_still_answers_when_the_refresh_fails(self):
+        Fake.sync_answers = [503]
+        rc, out, err = self.run_cli("list")
+        self.assertEqual((rc, [m["id"] for m in json.loads(out)]), (0, [101, 102]))
+        self.assertIn("may be out of date", err)
 
     def test_list_filter_passed_through(self):
         r = self.ok("list", "--filter", "is:unread from:ann", "-n", "3")
@@ -409,6 +468,123 @@ class MailTest(unittest.TestCase):
         for args in (["GET", MAIL + "/accounts"], ["PUT", "/remote.php/dav/files/agent/a%20b.txt"]):
             p = subprocess.run(["bash", script, *args], capture_output=True, env=env, timeout=30)
             self.assertNotEqual(p.returncode, 64, (args, p.stderr))
+
+    # --- replacing and deleting drafts
+
+    def drafts(self, **more):
+        Fake.cached.add(12)
+        MESSAGES[301] = a_draft(301, "Offer")
+        MESSAGES[302] = a_draft(302, "Re: Grüße")
+        for k, v in more.items():
+            MESSAGES[int(k[1:])] = v
+
+    def deletes(self):
+        return [p for m, p in Fake.every if m == "DELETE"]
+
+    def test_saved_draft_reports_its_id(self):
+        self.drafts()
+        r = self.ok("draft", "--to", "ann@example.org", "--subject", "Offer", "new text")  # an older draft has the same subject
+        self.assertEqual((r["id"], r["replaced"]), (900, None))
+        self.assertEqual(self.deletes(), [])
+
+    def test_saved_draft_that_does_not_show_up_is_still_reported(self):
+        self.drafts()
+        Fake.shows_new = False
+        rc, out, err = self.run_cli("draft", "--to", "ann@example.org", "--subject", "S", "x")
+        self.assertEqual((rc, json.loads(out)["saved"], json.loads(out)["id"]), (0, True, None))
+        self.assertIn("could not be found", err)
+
+    def test_replace_saves_first_and_then_trashes_the_old_one(self):
+        self.drafts()
+        self.may_trash = {302}
+        r = self.ok("draft", "--reply", "101", "--quote", "--replace", "302", "-", stdin=b"better text")
+        self.assertEqual((r["id"], r["replaced"]["id"], r["replaced"]["subject"]), (900, 302, "Re: Grüße"))
+        self.assertEqual((MESSAGES[302]["mailboxId"], MESSAGES[301]["mailboxId"]), (15, 12))
+        calls = [(m, p) for m, p in Fake.every]
+        self.assertLess(calls.index(("POST", MAIL + "/drafts/move/555")), calls.index(("DELETE", MAIL + "/messages/302")))
+        self.assertTrue(self.draft_payload()["bodyPlain"].startswith("better text\n\nOn "))
+
+    def test_replace_keeps_the_old_one_when_saving_fails(self):
+        self.drafts()
+        Fake.move_fails = True
+        rc, _, err = self.run_cli("draft", "--reply", "101", "--replace", "302", "x")
+        self.assertEqual((rc, self.deletes()), (2, [MAIL + "/drafts/555"]), err)
+
+    def test_replace_keeps_the_old_one_when_the_new_one_does_not_show_up(self):
+        self.drafts()
+        Fake.shows_new = False
+        rc, out, err = self.run_cli("draft", "--reply", "101", "--replace", "302", "x")
+        self.assertEqual((rc, out, self.deletes()), (2, "", []))
+        self.assertIn("draft 302 was kept", err)
+
+    def test_replace_reports_two_drafts_when_the_old_one_stays(self):
+        self.drafts()
+        self.may_trash, Fake.delete_fails = {302}, {302}
+        rc, _, err = self.run_cli("draft", "--reply", "101", "--replace", "302", "x")
+        self.assertEqual(rc, 2)
+        self.assertIn("saved as 900, but draft 302 could not be moved to Trash", err)
+
+    def test_a_draft_edited_since_is_not_replaced_or_deleted(self):
+        self.drafts()
+        Fake.gone, Fake.server_side = {302}, {303: a_draft(303, "Re: Grüße", body="<p>the person typed here</p>")}
+        for args in (("draft", "--reply", "101", "--replace", "302", "x"), ("draft-delete", "302")):
+            rc, _, err = self.run_cli(*args)
+            self.assertEqual(rc, 1, err)
+            self.assertIn("edited since you listed it", err)
+        self.assertNotIn(("POST", MAIL + "/drafts"), Fake.every)
+        self.assertEqual(MESSAGES[303]["mailboxId"], 12)
+
+    def test_only_drafts_can_be_replaced_or_deleted(self):
+        self.drafts(m401=a_draft(401, "Was a draft", mailboxId=15))
+        for mid in ("101", "103", "401"):  # inbox, sent, trash (where a delete is final)
+            for args in (("draft", "--reply", "101", "--replace", mid, "x"), ("draft-delete", mid)):
+                rc, _, err = self.run_cli(*args)
+                self.assertEqual(rc, 1, (args, err))
+                self.assertIn("not in a Drafts folder", err)
+        self.assertNotIn(("POST", MAIL + "/drafts"), Fake.every)
+
+    def test_replace_refuses_a_draft_with_attachments(self):
+        self.drafts(m304=a_draft(304, "With file", attachments=[{"fileName": "a.pdf", "mime": "application/pdf", "size": 1}]))
+        rc, _, err = self.run_cli("draft", "--reply", "101", "--replace", "304", "x")
+        self.assertEqual(rc, 1)
+        self.assertIn("has attachments", err)
+        self.assertNotIn(("POST", MAIL + "/drafts"), Fake.every)
+
+    def test_delete_moves_drafts_to_trash(self):
+        self.drafts()
+        self.may_trash = {301, 302}
+        r = self.ok("draft-delete", "301", "302", "301")
+        self.assertEqual(([d["id"] for d in r["deleted"]], r["folder"]), ([301, 302], "Trash"))
+        self.assertEqual(self.deletes(), [MAIL + "/messages/301", MAIL + "/messages/302"])
+
+    def test_delete_checks_all_ids_before_the_first_one_goes(self):
+        self.drafts()
+        self.assertEqual(self.run_cli("draft-delete", "301", "101")[0], 1)
+        self.assertEqual(self.deletes(), [])
+
+    def test_delete_reports_what_is_gone_when_one_fails(self):
+        self.drafts()
+        self.may_trash, Fake.delete_fails = {301, 302}, {302}
+        rc, _, err = self.run_cli("draft-delete", "301", "302")
+        self.assertEqual(rc, 2)
+        self.assertIn("draft 302 could not be deleted", err)
+        self.assertIn("already in Trash: [301]", err)
+
+    def test_delete_needs_a_trash_folder(self):
+        self.drafts()
+        trash = BOXES[1].pop()
+        try:
+            rc, _, err = self.run_cli("draft-delete", "301")
+        finally:
+            BOXES[1].append(trash)
+        self.assertEqual((rc, self.deletes()), (1, []))
+        self.assertIn("would be final", err)
+
+    def test_delete_and_replace_refuse_bad_ids(self):
+        for args in (("draft-delete",), ("draft-delete", "x"), ("draft-delete", "-1"), ("draft-delete", "1/../2"),
+                     ("draft", "--reply", "101", "--replace", "../1", "x")):
+            self.assertEqual(self.run_cli(*args)[0], 1, args)
+        self.assertEqual([p for m, p in Fake.every if m != "GET"], [])
 
     def test_no_change_commands(self):
         for sub in ("send", "delete", "move", "flag"):
