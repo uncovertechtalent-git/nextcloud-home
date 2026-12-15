@@ -263,7 +263,7 @@ class MailTest(unittest.TestCase):
     def test_list_still_answers_when_the_refresh_fails(self):
         Fake.sync_answers = [503]
         rc, out, err = self.run_cli("list")
-        self.assertEqual((rc, [m["id"] for m in json.loads(out)]), (0, [101, 102]))
+        self.assertEqual((rc, [m["id"] for m in json.loads(out)]), (3, [101, 102]))  # 3: an answer, maybe an old one
         self.assertIn("may be out of date", err)
 
     def test_list_filter_passed_through(self):
