@@ -21,7 +21,7 @@ there and not named is reported, never removed. The script touches only cards th
 the agent user owns: cards that a person adds stay as they are, and so do their
 lists and the labels they add. Titles must be unique on the page.
 
-A card that a person moved goes back on the next run. A card whose item left the page
+A card that a person moved or ticked as done goes back on the next run. A card whose item left the page
 goes to the list "Done" and is deleted --done-days days later (default 7). An item
 that comes back gets its card back. --about=TEXT keeps one card with that text at the
 end of the board, to say where to answer.
@@ -49,6 +49,8 @@ ABOUT_LIST, ABOUT_CARD = "About", "How this board works"
 COLORS = ["1f4fa8", "146c43", "8a5201", "6a4bc4", "a12a1c", "138c80", "c63e92", "56605b", "2f6fd6", "9a8c01"]
 TITLE_LIMIT = 255           # Deck refuses longer card titles
 LABEL_LIMIT = 100
+# Stop instead of sending more than this many cards to Done in one run (a wrong --section would send them all).
+GONE_LIMIT = (10, 0.5)      # (cards, share of the mirror's cards); --allow-mass-done overrides
 ITEM = re.compile(r"^- \*\*(.+?)\*\*\s*(.*)$")
 DUE = re.compile(r"(?:^|\s)Due: (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})\.?(?=\s|$)")
 SEAT = re.compile(r"(?:^|\s)Seat: ([^\n]+?)\s*$")
@@ -108,6 +110,8 @@ def parse(text, section, tz):
                 body = (body[:m.start()] + body[m.end():]).strip()
             elif re.search(r"(?:^|\s)Due:", body):
                 raise ncctl.Fail("line %d: want Due: YYYY-MM-DD HH:MM" % i["line"], 2)
+            if re.search(r"^\s*Seat:", body, re.M):
+                raise ncctl.Fail("line %d: Seat: has to be the last line of its item" % i["line"], 2)
             i["text"] = body
             i["title"] = re.sub(r"(?<!\.)\.$", "", i["title"])[:TITLE_LIMIT]
             k = key(i["title"])
@@ -207,7 +211,7 @@ class Board:
         card["stackId"], card["list"] = self.stacks[name], name
 
 
-def sync(board, lists, about, done_days, now):
+def sync(board, lists, about, done_days, now, allow_mass_done=False):
     counts = dict.fromkeys(("new", "changed", "moved", "to done", "deleted", "unchanged"), 0)
     board.open()
     ours = [c for c in board.cards if uid(c.get("owner")) == ncctl.USER]
@@ -215,6 +219,11 @@ def sync(board, lists, about, done_days, now):
     want = [(name, n, i) for name, items in lists for n, i in enumerate(items)]
     if about:
         want.append((ABOUT_LIST, 0, {"title": ABOUT_CARD, "text": about, "seats": [], "due": None}))
+    wanted = {key(i["title"]) for _, _, i in want}
+    gone = [c for c in ours if c["list"] != DONE and key(c["title"]) not in wanted]
+    if not allow_mass_done and len(gone) > max(GONE_LIMIT[0], GONE_LIMIT[1] * len(ours)):
+        raise ncctl.Fail("this run would send %d of %d cards to Done; is --section right? Pass --allow-mass-done if it is. "
+                         "Nothing was changed" % (len(gone), len(ours)), 2)
     board.need_lists([name for name, _ in lists] + [DONE] + ([ABOUT_LIST] if about else []))
     board.need_labels(seats)
     have = {}
@@ -246,7 +255,7 @@ def sync(board, lists, about, done_days, now):
                 changed = True
                 board.do("label a card", "PUT", board.path("stacks", card["stackId"], "cards", card["id"], "assignLabel") if board.bid else "",
                          {"labelId": board.labels[s]})
-        for s in sorted((mine | set(on) & set(seats)) - set(i["seats"])):
+        for s in sorted((mine | (set(on) & set(seats))) - set(i["seats"])):
             changed = True
             board.do("unlabel a card", "PUT", board.path("stacks", card["stackId"], "cards", card["id"], "removeLabel"), {"labelId": on[s]})
         counts["changed"] += changed and key(i["title"]) in have
@@ -259,6 +268,8 @@ def sync(board, lists, about, done_days, now):
             if now - finished >= datetime.timedelta(days=done_days):
                 counts["deleted"] += 1
                 board.do("delete a card", "DELETE", board.path("stacks", c["stackId"], "cards", c["id"]))
+                if not board.dry:
+                    board.cards.remove(c)   # nobody asks for its comments any more
             continue
         counts["to done"] += 1
         if c["list"] != DONE:
@@ -282,14 +293,14 @@ def comments(board):
 
 def main(argv):
     usage = ("usage: page-board.py FILE|- --board=NAME --section=HEADING --share=USER[,USER] [--about=TEXT] [--color=HEX]\n"
-             "                     [--tz=Europe/Berlin] [--done-days=7] [--dry-run] [--comments]")
+             "                     [--tz=Europe/Berlin] [--done-days=7] [--allow-mass-done] [--dry-run] [--comments]")
     opt = {"board": "", "section": "", "share": "", "about": "", "color": "1f4fa8", "tz": "Europe/Berlin", "done-days": "7"}
     flags, files = set(), []
     for a in argv:
         name, eq, value = a[2:].partition("=")
         if a.startswith("--") and eq and name in opt:
             opt[name] = value
-        elif a in ("--dry-run", "--comments"):
+        elif a in ("--dry-run", "--comments", "--allow-mass-done"):
             flags.add(a)
         elif a == "-" or not a.startswith("-"):
             files.append(a)
@@ -297,7 +308,8 @@ def main(argv):
             print("unknown option %s\n%s" % (a.split("=")[0], usage), file=sys.stderr)
             return 64
     shares = [u.strip() for u in opt["share"].split(",") if u.strip()]
-    if len(files) != 1 or not (opt["board"] and opt["section"] and shares) or not opt["done-days"].isdigit():
+    if len(files) != 1 or not (opt["board"] and opt["section"] and shares) or not opt["done-days"].isdigit() \
+            or not re.fullmatch(r"[0-9a-fA-F]{6}", opt["color"]):
         print(usage, file=sys.stderr)
         return 64
     dry = "--dry-run" in flags or "--comments" in flags
@@ -318,7 +330,8 @@ def main(argv):
             for c, who, what in comments(board):
                 print("%s | %s | %s" % (c["title"], who, " ".join(what.split())))
             return 0
-        counts = sync(board, lists, opt["about"], int(opt["done-days"]), datetime.datetime.now(datetime.timezone.utc))
+        counts = sync(board, lists, opt["about"], int(opt["done-days"]), datetime.datetime.now(datetime.timezone.utc),
+                      "--allow-mass-done" in flags)
         counts["cards with comments"] = len({c["id"] for c, _, _ in comments(board)}) if board.bid else 0
     except ncctl.Fail as e:
         print("page-board: %s" % e, file=sys.stderr)

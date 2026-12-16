@@ -248,7 +248,8 @@ class PageBoard(unittest.TestCase):
         for page in ("# nothing", "## Open\ntext", "## Open\n- **No list.**", "## Open\n### A\n- no title",
                      "## Open\n### A\n- **X.**\n- **3. x**", "## Open\n### A\n- **X.** Due: tomorrow",
                      "## Open\n### A\n- **X.** Due: 2030-02-31 10:00", "## Open\n### Done\n- **X.**",
-                     "## Open\n### A\n- **X.**\n### A\n- **Y.**"):
+                     "## Open\n### A\n- **X.**\n### A\n- **Y.**",
+                     "## Open\n### A\n- **X.** Text\n  Seat: One\n  Due: 2030-01-31 18:00"):
             with self.subTest(page):
                 self.run_it(page, code=2)
         self.assertEqual(self.deck.writes, 0)
@@ -257,6 +258,31 @@ class PageBoard(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(pb.main(["-", "--board=Demo", "--section=Open"]), 64)
             self.assertEqual(pb.main(["-", "--nonsense"]), 64)
+            self.assertEqual(pb.main(["-", "--board=Demo", "--section=Open", "--share=pat", "--color=red"]), 64)
+
+    def test_deleted_card_is_not_asked_for_comments(self):
+        self.run_it()
+        short = PAGE.replace("- **Call the shop.**\n  Ask for the price.\n", "")
+        self.run_it(short)
+        c = self.card("Call the shop")
+        self.deck.notes[c["id"]] = [("pat", "hello")]
+        c["done"] = "2000-01-01T00:00:00+00:00"
+        real = self.deck.api
+
+        def api(method, path, body=None, ok=None):
+            if "/comments" in path:
+                raise pb.ncctl.Fail("gone", 2)
+            return real(method, path, body)
+        pb.ncctl.api = api
+        self.assertIn("deleted 1, unchanged 3, cards with comments 0", self.run_it(short))
+
+    def test_wrong_section_does_not_clear_the_board(self):
+        many = "## Open\n### A\n" + "".join("- **Item %d.**\n" % n for n in range(101, 121)) + "## Other\n### B\n- **X.**\n"
+        self.run_it(many)
+        before = self.deck.writes
+        self.assertIn("would send 20 of 21 cards to Done", self.run_it(many, "--section=Other", code=2))
+        self.assertEqual(self.deck.writes, before)
+        self.assertIn("to done 20", self.run_it(many, "--section=Other", "--allow-mass-done"))
 
 
 if __name__ == "__main__":
