@@ -208,7 +208,22 @@ class DeckTicketTest(unittest.TestCase):
         got = self.ok("search", "router")
         self.assertEqual(len(got["comments"]), 1)
         hit = got["comments"][0]
-        self.assertEqual((hit["board"], hit["card"], hit["message"]), ("CIO", "CIO-%d" % self.bead, "[CEO] the router needs a reboot"))
+        self.assertEqual((hit["board"], hit["card"], hit["message"]), ("CIO", "proj-4f2a", "[CEO] the router needs a reboot"))
+        self.st.add_comment(self.hand, "[CEO] the router in the hall")
+        self.st.add_comment(self.d61, "router: yes", actor="boss")
+        got = self.ok("search", "router")
+        self.assertEqual(sorted(c["card"] for c in got["comments"]), ["D-61", "House-857", "proj-4f2a"])
+        # an archived card is named by Board-number, so the name never leads to a live card with the same bead id
+        old_copy = self.st.add_card(self.c_ready, "proj-4f2a · old copy", archived=True)
+        self.st.add_comment(old_copy, "[CTO] router, archived")
+        hit = next(c for c in self.ok("search", "archived")["comments"])
+        self.assertEqual((hit["card"], hit["archived"]), ("CIO-%d" % old_copy, True))
+        # a board the agent no longer sees: the bare ids, as before
+        self.st.boards[self.cto]["deletedAt"] = 1
+        gone = self.st.add_card(self.t_ready, "proj-gone · on a deleted board")
+        self.st.add_comment(gone, "[CTO] router, deleted board")
+        hit = next(c for c in self.ok("search", "deleted board")["comments"])
+        self.assertEqual((hit["card"], hit["archived"]), ("%d-%d" % (self.cto, gone), None))
         got = self.ok("search", "printer")
         self.assertEqual([c["card"] for c in got["cards"]], ["House-857"])
 
