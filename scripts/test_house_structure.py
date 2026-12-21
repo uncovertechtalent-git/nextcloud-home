@@ -217,8 +217,11 @@ class HouseStructure(unittest.TestCase):
         rc, out, err = self.run_cli()
         self.assertEqual(rc, 0, err)
         st = self.occ_now()
-        self.assertEqual([f["name"] for f in st["folders"]], ["House", "Company", "Agents", "Migration"])
+        self.assertEqual([f["name"] for f in st["folders"]], ["House", "Company", "Agents", "Migration", "Finance"])
         self.assertEqual(st["folders"][2]["groups"], {"admin": ["read", "write", "share", "delete"], "agents": ["read", "write", "delete"]})
+        # the agent reaches House, Migration and Finance through group agents, without admin rights
+        for i in (0, 3, 4):
+            self.assertEqual(st["folders"][i]["groups"]["agents"], ["read", "write", "delete"], st["folders"][i]["name"])
         self.assertEqual(st["calendars"][1], ["Company", "Company (display)"])
         self.assertEqual(st["books"][1], ["Company", "Company (display)"])
         self.assertEqual(st["subs"][0][0], "Holidays in Germany")
@@ -232,7 +235,7 @@ class HouseStructure(unittest.TestCase):
         rc, out, err = self.run_cli()
         self.assertEqual(rc, 0, err)
         self.assertEqual(out.strip(), "nothing to do")
-        self.assertEqual(len(self.occ_now()["folders"]), 4)
+        self.assertEqual(len(self.occ_now()["folders"]), 5)
         self.assertEqual(Dav.state["shares"], ["admin"])
 
     def test_adds_only_missing_group_and_keeps_existing_permissions(self):
@@ -292,7 +295,7 @@ class HouseStructure(unittest.TestCase):
             f.write(FAKE_OCC.replace('elif cmd == "groupfolders:group":', 'elif cmd == "groupfolders:group" and args[2] == "agents":\n    sys.exit(4)\nelif cmd == "groupfolders:group":'))
         rc, out, err = self.run_cli(occ_cmd="%s -I %s %s" % (sys.executable, fail_on_group, self.occ_state))
         self.assertEqual(rc, 2)
-        self.assertIn("did give group admin read+write+share+delete on Agents", out)
+        self.assertIn("did give group admin read+write+share+delete on House", out)  # agents first meets House
         self.assertNotIn("did give group agents", out)
         self.assertIn("occ groupfolders:group", err)
 
