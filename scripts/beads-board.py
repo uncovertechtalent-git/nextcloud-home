@@ -31,9 +31,11 @@ seat label but with the label "publishing" goes to board Publisher (the board
 Publishing is renamed once). Every other issue goes to board Beads. A desk:NAME
 label becomes the Deck label NAME.
 
-Restricted seats (CISO, CFO, Revenue, CHRO): their cards carry the title, the
-state and where the detail is (bd show in the vault), never the description,
-acceptance or notes.
+Restricted (the seats CISO, CFO, Revenue, CHRO, and any issue labelled security):
+their cards carry the title, the state and where the detail is (bd show in the
+vault), never the description, acceptance or notes. That holds for every card of
+such an issue the mirror finds, archived ones and those it otherwise leaves alone
+included: an issue labelled later loses the text on its old cards too.
 
 Boards that people outside group admin see (IT, Finance, House, the Desck) are
 never written: no route may name them, and a mirror board that is shared with
@@ -60,14 +62,15 @@ ncctl = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ncctl)
 
 BOARD = ("Beads", "6f5b9a")
-# (seat label, board, desk label or None). Restricted seats come first, so an issue with two seat labels that
-# includes one of them gets the restricted text.
+# (seat label, board, desk label or None). Restricted seats come first, so they win the board when an issue has two
+# seat labels. The text depends on restricted() alone, which looks at all of an issue's labels.
 SEATS = [("seat:ciso", ("CISO", "e9322d"), None), ("seat:cfo", ("CFO", "31cc7c"), None),
          ("seat:revenue", ("CFO", "31cc7c"), "revenue"), ("seat:chro", ("CHRO", "a44b9e"), None),
          ("seat:ceo", ("CEO", "0082c9"), None), ("seat:cto", ("CTO", "317ccc"), None), ("seat:cio", ("CIO", "f58b0a"), None),
          ("seat:cmo", ("CMO", "ff7a66"), None), ("seat:publisher", ("Publisher", "e9322d"), None),
          ("seat:cko", ("CKO", "f1db50"), None)]
-RESTRICTED = {"seat:ciso", "seat:cfo", "seat:revenue", "seat:chro"}
+# Labels whose issues show only title, state and bd show: four seats, and the label security on any seat.
+RESTRICTED = {"seat:ciso", "seat:cfo", "seat:revenue", "seat:chro", "security"}
 # (label, board) for issues without a seat label. First match wins.
 ROUTES = [("publishing", ("Publisher", "e9322d"))]
 RENAMED = {"Publisher": "Publishing"}  # board title -> its title before; the old board is renamed once, cards stay
@@ -380,6 +383,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
                 if not dry:
                     api("PUT", card_url(extra) + "/archive")
             live[iid] = cards[:1]
+    unarchived = set()
     # An issue that is shown again gets its archived card back (newest one), with its comments.
     for iid in sorted(cols):
         if iid not in live and iid in archived:
@@ -391,6 +395,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
             if not dry:
                 api("PUT", card_url(card) + "/unarchive")
             live[iid] = [dict(card, archived=False)]
+            unarchived.add(card["id"])
     # A card on another board than its issue's route moves there: same card id, so the comments stay.
     for iid in sorted(cols):
         if iid not in live:
@@ -488,6 +493,20 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
                     api("PUT", card_url(card, stacks[col]) + "/reorder", {"order": order, "stackId": stacks[col]})
             if not changed:
                 counts["unchanged"] += 1
+    # A restricted issue's other cards (archived, or of an issue that is not shown) lose their text too: an issue can be
+    # labelled security long after its card was archived. Deck edits an archived card in place; it stays archived.
+    rest = [c for cards in archived.values() for c in cards if c["id"] not in unarchived] + \
+        [c for iid, cards in live.items() if iid not in cols for c in cards]
+    for card in sorted(rest, key=lambda c: c["id"]):
+        issue = by_id[card_issue_id(card["title"], known)]
+        if restricted(issue) and (card.get("description") or "") != card_text(issue):
+            act(card["board"], "shorten the text of %s-%d (%s)" % (card["board"], card["id"], issue["id"]), "update")
+            if not dry:
+                owner = card.get("owner")
+                owner = owner.get("uid") if isinstance(owner, dict) else (owner or ncctl.USER)
+                api("PUT", card_url(card), {"title": card["title"], "type": "plain", "owner": owner,
+                                            "description": card_text(issue), "order": card.get("order", 0),
+                                            "duedate": card.get("duedate"), "done": card.get("done")})
     # Cards whose issue is no longer shown are archived, never deleted: their comments stay readable.
     for iid in sorted(gone):
         for card in live.get(iid, []):
