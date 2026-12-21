@@ -27,6 +27,18 @@ header of a request to NC_BASE.
   ncctl deck stack-create BOARD TITLE [ORDER]
   ncctl deck label-create BOARD TITLE COLOR
   ncctl deck share BOARD user|group NAME [read|edit|manage]
+  ncctl deck comment CARD TEXT|-                       a comment; it starts with the sender's tag and a time,
+                                                       as in [CIO, 21 Dec 12:50], at most 1000 characters
+  ncctl deck comments CARD [--after ID]                a card's comments, oldest first
+  ncctl deck inbox BOARD [--after ID] [--me SENDER]    comments on a board newer than ID, except those under
+                                                       your own tag (SENDER, default the board's title) through
+                                                       the agent account; "mark" is the id to pass next time
+  ncctl deck ticket BOARD TITLE TEXT|- [--stack STACK] a card now (default stack Ready, else the first)
+  ncctl deck move CARD STACK [--board BOARD]           to a stack, also on another board; comments stay
+  ncctl deck search TEXT [-n N]                        card comments (Deck's search), then card titles and text
+  ncctl deck export BOARD [BOARD ...]                  every comment of those boards as plain text, for a copy in git
+                                       CARD is D-61 (the Desck), a bead id (proj-4f2a), or Board-number
+                                       (House-857). BOARD is a title or an id.
   ncctl notes list
   ncctl notes get ID
   ncctl notes add TITLE [CONTENT|-] [--category NAME]
@@ -310,11 +322,300 @@ def resolve_stack(board, stack):
 
 PERMS = {"read": (False, False, False), "edit": (True, False, False), "manage": (True, True, True)}
 
+# --- Deck tickets: cards named by kind, comments as the log --------------------
+#
+# A card is named D-61 (an item on the board Desck, whose title starts with "61." or "D-61."), by a bead id
+# (a card whose title starts with "<id> · ", on any board), or Board-number (House-857: the Deck card id on that
+# board). A bare number is refused: it could be any of them.
+
+DECK_OCS = "/ocs/v2.php/apps/deck/api/v1.0"
+SEP = " · "
+COMMENT_LIMIT = 1000        # Deck (Nextcloud comments) refuses longer comments
+TAG = re.compile(r"\[([^\]\n]{1,80})\]")
+BEAD_ID = re.compile(r"[a-z0-9][a-z0-9-]*-[a-z0-9]+(?:\.[0-9]+)*")
+NAMES = "a card is named D-61 (the Desck), by a bead id (proj-4f2a), or Board-number (House-857)"
+
+
+def deck_boards():
+    return [b for b in api("GET", DECK + "/boards") if not b.get("deletedAt")]
+
+
+def board_by_name(name, boards=None):
+    """A board argument: an id, or a title (case-insensitive) of a board that is not archived."""
+    boards = deck_boards() if boards is None else boards
+    if name.isdigit():
+        hits = [b for b in boards if b["id"] == int(name)]
+    else:
+        hits = [b for b in boards if b["title"].lower() == name.lower() and not b.get("archived")]
+    if len(hits) != 1:
+        raise Fail("no single board %r (found %d; ncctl deck boards lists them)" % (name, len(hits)))
+    return hits[0]
+
+
+def board_cards(board, archived=True):
+    """Every card of a board, as dicts with stackId, stack (title), board (title), boardId and archived."""
+    out = []
+    for path, arch in (("stacks", False), ("stacks/archived", True)) if archived else (("stacks", False),):
+        for s in api("GET", "%s/boards/%d/%s" % (DECK, board["id"], path)):
+            for c in s.get("cards") or []:
+                out.append(dict(c, stackId=s["id"], stack=s["title"], board=board["title"], boardId=board["id"],
+                                archived=arch or bool(c.get("archived"))))
+    return out
+
+
+def bead_of(title):
+    """The bead id that starts a card title, or None."""
+    head = title.split(SEP, 1)[0] if SEP in title else None
+    return head if head and BEAD_ID.fullmatch(head) else None
+
+
+def card_name(card):
+    if card["board"] == "Desck":
+        m = re.match(r"(?:D-)?(\d+)\.\s", card["title"])
+        if m:
+            return "D-" + m.group(1)
+    return bead_of(card["title"]) or "%s-%d" % (card["board"], card["id"])
+
+
+def pick(hits, name):
+    live = [c for c in hits if not c["archived"]]
+    hits = live or hits
+    if len(hits) > 1:
+        raise Fail("%s names %d cards: %s; name one by Board-number" % (name, len(hits), ", ".join(
+            "%s-%d%s" % (c["board"], c["id"], " (archived)" if c["archived"] else "") for c in hits)))
+    return hits[0]
+
+
+def find_card(name):
+    """The card a name stands for (see NAMES)."""
+    if name.isdigit():
+        raise Fail("%r is a bare number, which could be a Desck item, a card or a pull request: %s" % (name, NAMES))
+    boards = deck_boards()
+    m = re.fullmatch(r"[Dd]-(\d+)", name)
+    if m:
+        desck = board_by_name("Desck", boards)
+        hits = [c for c in board_cards(desck) if re.match(r"(?:D-)?%s\.\s" % m.group(1), c["title"])]
+        if not hits:
+            raise Fail("no card D-%s on the board Desck" % m.group(1))
+        return pick(hits, name)
+    m = re.fullmatch(r"(.+)-(\d+)", name)
+    if m:
+        named = [b for b in boards if b["title"].lower() == m.group(1).lower() and not b.get("archived")]
+        if len(named) > 1:
+            raise Fail("%d boards are called %s: name the card on the board you mean by its id" % (len(named), m.group(1)))
+        if len(named) == 1:
+            hits = [c for c in board_cards(named[0]) if c["id"] == int(m.group(2))]
+            if not hits:
+                raise Fail("no card %s on board %s" % (m.group(2), named[0]["title"]))
+            return hits[0]
+    if BEAD_ID.fullmatch(name):
+        hits = [c for b in boards if not b.get("archived") for c in board_cards(b) if c["title"].startswith(name + SEP)]
+        if not hits:
+            raise Fail("no card for %s on any board (the mirror makes it after the next vault commit; "
+                       "ncctl deck ticket makes one now)" % name)
+        return pick(hits, name)
+    raise Fail("%r is no card name: %s" % (name, NAMES))
+
+
+def card_comments(cid, after=0):
+    """All comments of a card, oldest first (Deck gives newest first, at most 200 a page)."""
+    out, offset = [], 0
+    while True:
+        page = ocs_data(api("GET", "%s/cards/%d/comments?limit=200&offset=%d" % (DECK_OCS, cid, offset)))
+        page = page if isinstance(page, list) else []
+        out += page
+        if len(page) < 200:
+            break
+        offset += 200
+    return [{"id": c["id"], "author": c.get("actorId"), "time": c.get("creationDateTime"), "message": c.get("message")}
+            for c in sorted(out, key=lambda c: c["id"]) if c["id"] > after]
+
+
+def has_comments(card):
+    return card.get("commentsCount") is None or card["commentsCount"] > 0
+
+
+def sender(message):
+    """The sender in a comment's tag: [CIO, 21 Dec 12:50] -> CIO. None without a tag."""
+    m = TAG.match(message or "")
+    return m.group(1).split(",", 1)[0].strip() if m else None
+
+
+def card_out(card):
+    return {"name": card_name(card), "id": card["id"], "title": card["title"], "board": card["board"],
+            "stack": card["stack"], "archived": card["archived"]}
+
+
+def full_update(board_id, stack_id, card, **change):
+    """PUT a card with all its fields. The stack in the URL is where the card goes, on any board (Deck keeps the id,
+    so its comments, and carries the labels across by title)."""
+    owner = card.get("owner")
+    owner = owner.get("uid") if isinstance(owner, dict) else (owner or USER)
+    body = {"title": card["title"], "type": "plain", "owner": owner, "description": card.get("description") or "",
+            "order": card.get("order", 0), "duedate": card.get("duedate"), "startdate": card.get("startdate"),
+            "done": card.get("done")}
+    body.update(change)
+    return api("PUT", "%s/boards/%d/stacks/%d/cards/%d" % (DECK, board_id, stack_id, card["id"]), body)
+
+
+def audience(board_id):
+    """Who sees a board: its owner and every user or group it is shared with, as (kind, name) pairs."""
+    b = api("GET", "%s/boards/%d" % (DECK, board_id))
+    owner = b.get("owner")
+    out = {("user", owner.get("uid") if isinstance(owner, dict) else owner)}
+    for a in b.get("acl", []):
+        p = a.get("participant")
+        kind, name = (p.get("type"), p.get("primaryKey")) if isinstance(p, dict) else (a.get("type"), p)
+        out.add(("user" if kind == 0 else "group" if kind == 1 else str(kind), name))
+    return out
+
+
+def deck_tickets(sub, rest):
+    """The ticket commands. Returns False for a sub-command that is not one of them."""
+    if sub == "comment":
+        if len(rest) != 2:
+            raise Fail("usage: ncctl deck comment CARD TEXT|-")
+        text = read_input(rest[1]).decode("utf-8").strip()
+        if not text:
+            raise Fail("empty comment")
+        if not TAG.match(text):
+            raise Fail("a comment starts with its sender's tag and a time, as in [CIO, 21 Dec 12:50]: all seats write as one "
+                       "account, so the tag is the only mark of the sender")
+        if len(text) > COMMENT_LIMIT:
+            raise Fail("the comment has %d characters and Deck takes %d: put the long text in a vault file and name its path"
+                       % (len(text), COMMENT_LIMIT))
+        card = find_card(rest[0])
+        made = ocs_data(api("POST", "%s/cards/%d/comments" % (DECK_OCS, card["id"]), {"message": text}))
+        emit(dict(card_out(card), card=card_name(card), comment=made.get("id")))
+    elif sub == "comments":
+        after, rest = opt(rest, "--after")
+        if len(rest) != 1:
+            raise Fail("usage: ncctl deck comments CARD [--after ID]")
+        card = find_card(rest[0])
+        emit(dict(card_out(card), comments=card_comments(card["id"], int(after or 0))))
+    elif sub == "inbox":
+        after, rest = opt(rest, "--after")
+        me, rest = opt(rest, "--me")
+        if len(rest) != 1:
+            raise Fail("usage: ncctl deck inbox BOARD [--after ID] [--me SENDER]")
+        board = board_by_name(rest[0])
+        me = (me or board["title"]).lower()
+        after = int(after or 0)
+        found = []
+        for card in board_cards(board):
+            if not has_comments(card):
+                continue
+            for c in card_comments(card["id"], after):
+                # Your own tag, written through the agent account, is the only thing left out. A comment from any
+                # other account is a person's and always counts.
+                if c["author"] == USER and (sender(c["message"]) or "").lower() == me:
+                    continue
+                found.append(dict(c, card=card_name(card), title=card["title"]))
+        found.sort(key=lambda c: c["id"])
+        emit({"board": board["title"], "me": me, "after": after, "mark": max([after] + [c["id"] for c in found]),
+              "comments": found})
+    elif sub == "ticket":
+        stack_arg, rest = opt(rest, "--stack")
+        if len(rest) != 3 or not rest[1].strip():
+            raise Fail("usage: ncctl deck ticket BOARD TITLE TEXT|- [--stack STACK]")
+        board = board_by_name(rest[0])
+        if stack_arg:
+            stack = resolve_stack(board["id"], stack_arg)
+        else:
+            stacks = api("GET", "%s/boards/%d/stacks" % (DECK, board["id"]))
+            if not stacks:
+                raise Fail("board %s has no stacks" % board["title"])
+            stack = next((s["id"] for s in stacks if s["title"] == "Ready"), stacks[0]["id"])
+        desc = read_input(rest[2]).decode("utf-8")
+        card = api("POST", "%s/boards/%d/stacks/%d/cards" % (DECK, board["id"], stack),
+                   {"title": " ".join(rest[1].split()), "type": "plain", "order": 0, "description": desc})
+        title = {s["id"]: s["title"] for s in api("GET", "%s/boards/%d/stacks" % (DECK, board["id"]))}.get(stack)
+        emit(card_out(dict(card, board=board["title"], boardId=board["id"], stack=title, archived=False)))
+    elif sub == "move":
+        board_arg, rest = opt(rest, "--board")
+        if len(rest) != 2:
+            raise Fail("usage: ncctl deck move CARD STACK [--board BOARD]")
+        card = find_card(rest[0])
+        if card["archived"]:
+            raise Fail("%s is archived: unarchive it in Deck first" % card_name(card))
+        target = board_by_name(board_arg) if board_arg else {"id": card["boardId"], "title": card["board"]}
+        stack = resolve_stack(target["id"], rest[1])
+        if target["id"] == card["boardId"]:
+            # Deck moves a card to the stack named in the URL; the stackId in the body alone does not move it.
+            api("PUT", "%s/boards/%d/stacks/%d/cards/%d/reorder" % (DECK, target["id"], stack, card["id"]),
+                {"order": 0, "stackId": stack})
+        else:
+            # A move never widens who sees a card: the target board's audience must already see the source board.
+            wider = audience(target["id"]) - audience(card["boardId"])
+            if wider:
+                raise Fail("board %s is seen by %s, who do not see board %s: a move never widens who sees a card. "
+                           "Nothing was moved" % (target["title"], ", ".join("%s %s" % w for w in sorted(wider, key=str)), card["board"]))
+            full_update(target["id"], stack, card)
+        title = {s["id"]: s["title"] for s in api("GET", "%s/boards/%d/stacks" % (DECK, target["id"]))}.get(stack)
+        out = card_out(dict(card, board=target["title"], boardId=target["id"], stack=title))
+        if bead_of(card["title"]):
+            out["note"] = ("a mirrored card: on a mirror board the mirror puts it back on its next run unless bd changes too; "
+                           "on any other board it is left alone and the mirror makes a new card")
+        emit(out)
+    elif sub == "search":
+        n, rest = opt(rest, "-n")
+        if len(rest) != 1 or not rest[0].strip():
+            raise Fail("usage: ncctl deck search TEXT [-n N]")
+        n = int(n or 20)
+        q = urllib.parse.urlencode({"term": rest[0], "limit": n})
+        titles = {b["id"]: b["title"] for b in deck_boards()}
+        res = ocs_data(api("GET", "/ocs/v2.php/search/providers/search-deck-comment/search?" + q))
+        comments, odd = [], 0
+        for e in (res.get("entries") or []) if isinstance(res, dict) else []:
+            m = re.search(r"/board/(\d+)/card/(\d+)/comments/(\d+)", e.get("resourceUrl") or "")
+            if not m:
+                odd += 1
+            else:
+                bid, cid, mid = (int(x) for x in m.groups())
+                comments.append({"board": titles.get(bid, bid), "card": "%s-%d" % (titles.get(bid, bid), cid),
+                                 "comment": mid, "by_on": e.get("title"), "message": e.get("subline")})
+        cards = ocs_data(api("GET", "%s/search?%s" % (DECK_OCS, q)))
+        out_cards = []
+        for c in cards if isinstance(cards, list) else []:
+            board = (c.get("relatedBoard") or {}).get("title", "?")
+            out_cards.append({"card": card_name(dict(c, board=board)), "id": c["id"], "title": c["title"], "board": board,
+                              "stack": (c.get("relatedStack") or {}).get("title")})
+        if odd:
+            sys.stderr.write("ncctl: %d comment hits had a link this version does not read; they are left out\n" % odd)
+        emit({"comments": comments, "cards": out_cards})
+    elif sub == "export":
+        if not rest:
+            raise Fail("usage: ncctl deck export BOARD [BOARD ...]: name the boards, so a copy never takes in a board by accident")
+        boards = deck_boards()
+        chosen = [board_by_name(b, boards) for b in rest]
+        out = ["# Deck comments: per board, per card, oldest first. Cards without comments are left out.", ""]
+        for board in chosen:
+            out += ["## %s (board %d)" % (board["title"], board["id"]), ""]
+            for card in sorted(board_cards(board), key=lambda c: c["id"]):
+                if not has_comments(card):
+                    continue
+                cs = card_comments(card["id"])
+                if not cs:
+                    continue
+                out.append("### %s (card %d, %s%s)" % (card["title"], card["id"], card["stack"], ", archived" if card["archived"] else ""))
+                for c in cs:
+                    lines = (c["message"] or "").split("\n")
+                    out.append("- #%d %s %s: %s" % (c["id"], c["time"], c["author"], lines[0]))
+                    out += ["  " + line for line in lines[1:]]
+                out.append("")
+        sys.stdout.write("\n".join(out).rstrip("\n") + "\n")
+    else:
+        return False
+    return True
+
 
 def cmd_deck(args):
     if not args:
-        raise Fail("usage: ncctl deck boards|stacks|card|board-create|stack-create|label-create|share ...")
+        raise Fail("usage: ncctl deck boards|stacks|card|board-create|stack-create|label-create|share|"
+                   "comment|comments|inbox|ticket|move|search|export ...")
     sub, rest = args[0], args[1:]
+    if deck_tickets(sub, rest):
+        return
     if sub == "boards":
         emit([{"id": b["id"], "title": b["title"], "archived": b.get("archived", False)} for b in api("GET", DECK + "/boards")])
     elif sub == "stacks":

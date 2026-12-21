@@ -23,6 +23,11 @@
           "write",
           "share",
           "delete"
+        ],
+        "agents": [
+          "read",
+          "write",
+          "delete"
         ]
       }
     },
@@ -70,6 +75,32 @@
           "read",
           "write",
           "share",
+          "delete"
+        ],
+        "agents": [
+          "read",
+          "write",
+          "delete"
+        ]
+      }
+    },
+    {
+      "name": "Finance",
+      "groups": {
+        "finance": [
+          "read",
+          "write",
+          "delete"
+        ],
+        "admin": [
+          "read",
+          "write",
+          "share",
+          "delete"
+        ],
+        "agents": [
+          "read",
+          "write",
           "delete"
         ]
       }

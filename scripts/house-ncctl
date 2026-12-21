@@ -1,0 +1,25 @@
+#!/bin/sh
+# house-ncctl: run ncctl on the Nextcloud host from another machine, over ssh, with the same arguments and stdin.
+#
+#   house-ncctl deck inbox CIO --after 1234
+#   printf '%s\n' '[CIO, 21 Dec 12:50] done' | house-ncctl deck comment proj-4f2a -
+#
+# The name is not ncctl because macOS ships its own ncctl (an NFS tool) in /usr/bin.
+# The app password never leaves the host: ncctl reads it there, as it always does.
+#
+# HOUSE_NC_HOST   ssh destination (default: the alias house-nc; give it a Host entry in ~/.ssh/config)
+# HOUSE_NC_NCCTL  ncctl on that host (default: services/nextcloud/scripts/ncctl, from the home folder there)
+# HOUSE_NC_SSH    the ssh command (default: ssh; the tests put a stand-in here)
+#
+# Each argument goes across single-quoted, so spaces, quotes and $ arrive as typed. A trailing line break at the
+# end of an argument is dropped; send such text on stdin with -.
+set -eu
+host=${HOUSE_NC_HOST:-house-nc}
+ncctl=${HOUSE_NC_NCCTL:-services/nextcloud/scripts/ncctl}
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+cmd=$(quote "$ncctl")
+for arg in "$@"; do
+  cmd="$cmd $(quote "$arg")"
+done
+# shellcheck disable=SC2086  # HOUSE_NC_SSH may hold a command with options
+exec ${HOUSE_NC_SSH:-ssh} -o BatchMode=yes -o ConnectTimeout=5 "$host" "$cmd"
