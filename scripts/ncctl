@@ -565,14 +565,17 @@ def deck_tickets(sub, rest):
         q = urllib.parse.urlencode({"term": rest[0], "limit": n})
         boards = {b["id"]: b for b in deck_boards()}
         titles = {i: b["title"] for i, b in boards.items()}
-        names = {}  # board id -> {card id: name}, read once per board that has a hit
+        names = {}  # board id -> {card id: (name, archived)}, read once per board that has a hit
 
         def name_of(bid, cid):
+            """A live card by its kind; an archived one by Board-number, which names only it (a bead id names the live
+            card, if there is one)."""
             if bid not in boards:
-                return "%s-%d" % (bid, cid)
+                return "%s-%d" % (bid, cid), None
             if bid not in names:
-                names[bid] = {c["id"]: card_name(c) for c in board_cards(boards[bid])}
-            return names[bid].get(cid, "%s-%d" % (titles[bid], cid))
+                names[bid] = {c["id"]: ("%s-%d" % (c["board"], c["id"]) if c["archived"] else card_name(c), c["archived"])
+                              for c in board_cards(boards[bid])}
+            return names[bid].get(cid, ("%s-%d" % (titles[bid], cid), None))
 
         res = ocs_data(api("GET", "/ocs/v2.php/search/providers/search-deck-comment/search?" + q))
         comments, odd = [], 0
@@ -582,7 +585,8 @@ def deck_tickets(sub, rest):
                 odd += 1
             else:
                 bid, cid, mid = (int(x) for x in m.groups())
-                comments.append({"board": titles.get(bid, bid), "card": name_of(bid, cid),
+                name, archived = name_of(bid, cid)
+                comments.append({"board": titles.get(bid, bid), "card": name, "archived": archived,
                                  "comment": mid, "by_on": e.get("title"), "message": e.get("subline")})
         cards = ocs_data(api("GET", "%s/search?%s" % (DECK_OCS, q)))
         out_cards = []
