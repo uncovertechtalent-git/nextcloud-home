@@ -226,11 +226,31 @@ class BeadsBoardTest(unittest.TestCase):
         self.assertIn(SECRET, self.card("demo-a1", "CIO")["description"])                 # no security label: full text
         self.assertEqual(self.card("demo-a2", "CTO")["description"],
                          "**demo-a2** · state: open  \nDetail in the vault: `bd show demo-a2`")
-        self.assertNotIn(SECRET, self.card("demo-a4")["description"])                     # no seat: board Beads, short
+        self.assertEqual(self.card("demo-a4")["description"],                                # no seat: board Beads, short
+                         "**demo-a4** · state: in_progress  \nDetail in the vault: `bd show demo-a4`")
         # labelled security later: the card keeps its place and loses its text
         self.ok([seat(ISSUES[0], "seat:cio", "security", description=SECRET), seat(ISSUES[1], "seat:cto", "security", notes=SECRET),
                  seat(ISSUES[3], "security", description=SECRET)])
         self.assertNotIn(SECRET, self.card("demo-a1", "CIO")["description"])
+
+    def test_archived_and_skipped_cards_lose_their_text_when_the_issue_is_restricted_later(self):
+        self.ok([dict(ISSUES[0], description=SECRET), dict(ISSUES[1], description=SECRET)])
+        a1, a2 = self.card("demo-a1")["id"], self.card("demo-a2")["id"]
+        self.ok([dict(ISSUES[0], description=SECRET, status="closed", closed_at=iso(30)), dict(ISSUES[1], description=SECRET)])
+        self.assertTrue(self.st.cards[a1]["archived"])
+        self.assertIn(SECRET, self.st.cards[a1]["description"])
+        # labelled security later: the archived card and the card of an issue with an unknown status are both shortened
+        out = self.ok([seat(ISSUES[0], "security", description=SECRET, status="closed", closed_at=iso(30)),
+                       seat(ISSUES[1], "security", description=SECRET, status="pinned")])
+        self.assertIn("shorten the text of", out)
+        self.assertEqual(self.st.cards[a1]["description"], "**demo-a1** · state: closed  \nDetail in the vault: `bd show demo-a1`")
+        self.assertTrue(self.st.cards[a1]["archived"])                                         # still archived
+        self.assertNotIn(SECRET, self.st.cards[a2]["description"])
+        self.assertFalse(self.st.cards[a2]["archived"])                                        # unknown status: stays
+        self.st.log.clear()
+        self.ok([seat(ISSUES[0], "security", description=SECRET, status="closed", closed_at=iso(30)),
+                 seat(ISSUES[1], "security", description=SECRET, status="pinned")])
+        self.assertEqual(self.st.writes(), [])                                                 # once only
 
     def test_card_moving_to_a_restricted_board_takes_its_new_text_in_the_move(self):
         self.ok([seat(ISSUES[0], "seat:cio", description=SECRET)])
