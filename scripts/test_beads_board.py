@@ -220,6 +220,18 @@ class BeadsBoardTest(unittest.TestCase):
         self.assertEqual(self.card("demo-a1", "CISO")["description"],
                          "**demo-a1** · state: open  \nDetail in the vault: `bd show demo-a1`")
 
+    def test_security_label_restricts_on_any_seat(self):
+        self.ok([seat(ISSUES[0], "seat:cio", description=SECRET), seat(ISSUES[1], "seat:cto", "security", notes=SECRET),
+                 seat(ISSUES[3], "security", description=SECRET)])
+        self.assertIn(SECRET, self.card("demo-a1", "CIO")["description"])                 # no security label: full text
+        self.assertEqual(self.card("demo-a2", "CTO")["description"],
+                         "**demo-a2** · state: open  \nDetail in the vault: `bd show demo-a2`")
+        self.assertNotIn(SECRET, self.card("demo-a4")["description"])                     # no seat: board Beads, short
+        # labelled security later: the card keeps its place and loses its text
+        self.ok([seat(ISSUES[0], "seat:cio", "security", description=SECRET), seat(ISSUES[1], "seat:cto", "security", notes=SECRET),
+                 seat(ISSUES[3], "security", description=SECRET)])
+        self.assertNotIn(SECRET, self.card("demo-a1", "CIO")["description"])
+
     def test_card_moving_to_a_restricted_board_takes_its_new_text_in_the_move(self):
         self.ok([seat(ISSUES[0], "seat:cio", description=SECRET)])
         cid = self.card("demo-a1", "CIO")["id"]

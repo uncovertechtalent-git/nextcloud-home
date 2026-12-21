@@ -118,6 +118,12 @@ class RedactHistoryTest(unittest.TestCase):
         rc, out, err = self.cli(SCRIPT, ISSUES)                                         # again: nothing left
         self.assertIn("description_prev cleared 0, activity rows deleted 0", out)
 
+    def test_security_label_counts_as_restricted(self):
+        issues = [ISSUES[0], ISSUES[1], dict(ISSUES[2], labels=["seat:cio", "security"])]
+        rc, out, err = self.cli(SCRIPT, issues)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("3 restricted issues, 3 cards, description_prev cleared 3, activity rows deleted 6", out)
+
     def test_nothing_restricted_means_no_database_call(self):
         rc, out, err = self.cli(SCRIPT, [ISSUES[2]], db_exec="/nonexistent/db-client")
         self.assertEqual(rc, 0, err)

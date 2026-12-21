@@ -31,7 +31,8 @@ seat label but with the label "publishing" goes to board Publisher (the board
 Publishing is renamed once). Every other issue goes to board Beads. A desk:NAME
 label becomes the Deck label NAME.
 
-Restricted seats (CISO, CFO, Revenue, CHRO): their cards carry the title, the
+Restricted (the seats CISO, CFO, Revenue, CHRO, and any issue labelled security):
+their cards carry the title, the
 state and where the detail is (bd show in the vault), never the description,
 acceptance or notes.
 
@@ -67,7 +68,8 @@ SEATS = [("seat:ciso", ("CISO", "e9322d"), None), ("seat:cfo", ("CFO", "31cc7c")
          ("seat:ceo", ("CEO", "0082c9"), None), ("seat:cto", ("CTO", "317ccc"), None), ("seat:cio", ("CIO", "f58b0a"), None),
          ("seat:cmo", ("CMO", "ff7a66"), None), ("seat:publisher", ("Publisher", "e9322d"), None),
          ("seat:cko", ("CKO", "f1db50"), None)]
-RESTRICTED = {"seat:ciso", "seat:cfo", "seat:revenue", "seat:chro"}
+# Labels whose issues show only title, state and bd show: four seats, and the label security on any seat.
+RESTRICTED = {"seat:ciso", "seat:cfo", "seat:revenue", "seat:chro", "security"}
 # (label, board) for issues without a seat label. First match wins.
 ROUTES = [("publishing", ("Publisher", "e9322d"))]
 RENAMED = {"Publisher": "Publishing"}  # board title -> its title before; the old board is renamed once, cards stay
