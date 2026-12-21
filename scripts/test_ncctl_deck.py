@@ -208,7 +208,11 @@ class DeckTicketTest(unittest.TestCase):
         got = self.ok("search", "router")
         self.assertEqual(len(got["comments"]), 1)
         hit = got["comments"][0]
-        self.assertEqual((hit["board"], hit["card"], hit["message"]), ("CIO", "CIO-%d" % self.bead, "[CEO] the router needs a reboot"))
+        self.assertEqual((hit["board"], hit["card"], hit["message"]), ("CIO", "proj-4f2a", "[CEO] the router needs a reboot"))
+        self.st.add_comment(self.hand, "[CEO] the router in the hall")
+        self.st.add_comment(self.d61, "router: yes", actor="boss")
+        got = self.ok("search", "router")
+        self.assertEqual(sorted(c["card"] for c in got["comments"]), ["D-61", "House-857", "proj-4f2a"])
         got = self.ok("search", "printer")
         self.assertEqual([c["card"] for c in got["cards"]], ["House-857"])
 
