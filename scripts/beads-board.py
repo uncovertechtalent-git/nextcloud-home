@@ -15,8 +15,10 @@ it the full list (closed issues included), or it stops before archiving much.
 
 Card comments are the log of a ticket, so the mirror never deletes a card and
 never reads, writes or deletes a comment:
-- a card whose issue left the board (closed longer ago than --done-days, or gone
-  from the input) is archived; if the issue comes back, the card is unarchived;
+- a card whose issue left the board (closed longer ago than --done-days, or with
+  a status the script does not know) is archived; if the issue comes back, the card
+  with the most comments is unarchived. A card whose issue is missing from the input
+  is not the mirror's (see above) and stays as it is;
 - a card whose issue changed board is moved to the new board: same card, same
   comments (Deck carries its labels across by title);
 - a second card for the same issue (for example one made at once with
@@ -35,8 +37,9 @@ acceptance or notes.
 
 Boards that people outside group admin see (IT, Finance, House, the Desck) are
 never written: no route may name them, and a mirror board that is shared with
-anyone beyond SHARES is refused before any write to it. So no issue, and no
-issue labelled security, reaches a board that someone outside group admin sees.
+anyone beyond SHARES, or that another account owns, is refused before any write to
+it. So no issue, and no issue labelled security, reaches a board that someone outside
+group admin sees.
 
 Columns: Ready (open, nothing open blocking it), In progress, Blocked (open with
 an open "blocks" dependency, or under a blocked parent), Deferred, Done (closed in the last --done-days
@@ -246,9 +249,10 @@ def ensure_board(dry, actions, board_def=BOARD, boards=None):
     api, deck = ncctl.api, ncctl.DECK
     boards = api("GET", deck + "/boards") if boards is None else boards
     title = board_def[0]
-    found = [b for b in boards if b["title"] == title and not b.get("archived")]
+    boards = [b for b in boards if not b.get("archived") and not b.get("deletedAt")]  # Deck lists deleted boards for a while
+    found = [b for b in boards if b["title"] == title]
     if not found and title in RENAMED:
-        old = [b for b in boards if b["title"] == RENAMED[title] and not b.get("archived")]
+        old = [b for b in boards if b["title"] == RENAMED[title]]
         if len(old) == 1:
             actions.append("rename board %s to %s" % (RENAMED[title], title))
             if not dry:
@@ -265,6 +269,11 @@ def ensure_board(dry, actions, board_def=BOARD, boards=None):
         bid = api("POST", deck + "/boards", {"title": title, "color": board_def[1]})["id"]
         actions.append("create board %s" % title)
     board = api("GET", "%s/boards/%d" % (deck, bid))
+    owner = board.get("owner")
+    owner = owner.get("uid") if isinstance(owner, dict) else owner
+    if owner != ncctl.USER:
+        raise ncctl.Fail("board %s belongs to %s, not to %s: its owner would see every card. Nothing was written to it"
+                         % (title, owner, ncctl.USER), 2)
     shared = shared_with(board)
     allowed = {(0 if kind == "user" else 1, name) for kind, name, _ in SHARES}
     extra = sorted(shared - allowed, key=str)
@@ -345,7 +354,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
             archived.setdefault(k, []).extend(v)
 
     # Before any card is written: would this run archive a large share of the mirror's cards?
-    gone = [iid for iid in live if iid not in cols]
+    gone = [iid for iid in live if iid not in cols and column(by_id[iid], set(), now, done_days) != "?"]
     total = sum(len(v) for v in live.values())
     if not allow_mass_archive and len(gone) > max(ARCHIVE_LIMIT[0], ARCHIVE_LIMIT[1] * total):
         raise ncctl.Fail("this run would archive %d of %d mirror cards; was the input filtered? Feed bd list --all --limit 0 "
@@ -374,7 +383,8 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
     # An issue that is shown again gets its archived card back (newest one), with its comments.
     for iid in sorted(cols):
         if iid not in live and iid in archived:
-            card = max(archived[iid], key=lambda c: c["id"])
+            # the card with the most comments, so a thread is never split between two cards; then the newest
+            card = min(archived[iid], key=lambda c: (-(c.get("commentsCount") or 0), -c["id"]))
             if card["board"] not in ok:
                 continue
             act(card["board"], "unarchive %s" % iid, "unarchive")
@@ -387,7 +397,10 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
             continue
         card = live[iid][0]
         target = route(by_id[iid])[0]
-        if card["board"] == target or target not in ok:
+        if card["board"] == target:
+            continue
+        if target not in ok:
+            act(card["board"], "keep %s on board %s: board %s was refused" % (iid, card["board"], target))
             continue
         bid, stacks, _ = infos[target]
         col = cols[iid]
@@ -401,8 +414,9 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
             resp = api("PUT", card_url(card, stacks[col], bid),
                        {"title": moved["title"], "type": "plain", "owner": owner, "description": moved["description"],
                         "order": card.get("order", 0), "duedate": card.get("duedate"), "done": card.get("done")})
-            if isinstance(resp, dict) and "labels" in resp:
-                moved["labels"] = resp["labels"]
+            if not (isinstance(resp, dict) and "labels" in resp):  # Deck copied the labels; read their ids on the new board
+                resp = api("GET", card_url(moved))
+            moved["labels"] = resp.get("labels") or []
         live[iid] = [moved]
 
     def by_priority(iid):

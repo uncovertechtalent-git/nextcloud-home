@@ -36,7 +36,7 @@ header of a request to NC_BASE.
   ncctl deck ticket BOARD TITLE TEXT|- [--stack STACK] a card now (default stack Ready, else the first)
   ncctl deck move CARD STACK [--board BOARD]           to a stack, also on another board; comments stay
   ncctl deck search TEXT [-n N]                        card comments (Deck's search), then card titles and text
-  ncctl deck export [BOARD ...]                        every comment as plain text, for a copy in git
+  ncctl deck export BOARD [BOARD ...]                  every comment of those boards as plain text, for a copy in git
                                        CARD is D-61 (the Desck), a bead id (proj-4f2a), or Board-number
                                        (House-857). BOARD is a title or an id.
   ncctl notes list
@@ -401,6 +401,8 @@ def find_card(name):
     m = re.fullmatch(r"(.+)-(\d+)", name)
     if m:
         named = [b for b in boards if b["title"].lower() == m.group(1).lower() and not b.get("archived")]
+        if len(named) > 1:
+            raise Fail("%d boards are called %s: name the card on the board you mean by its id" % (len(named), m.group(1)))
         if len(named) == 1:
             hits = [c for c in board_cards(named[0]) if c["id"] == int(m.group(2))]
             if not hits:
@@ -454,6 +456,18 @@ def full_update(board_id, stack_id, card, **change):
             "done": card.get("done")}
     body.update(change)
     return api("PUT", "%s/boards/%d/stacks/%d/cards/%d" % (DECK, board_id, stack_id, card["id"]), body)
+
+
+def audience(board_id):
+    """Who sees a board: its owner and every user or group it is shared with, as (kind, name) pairs."""
+    b = api("GET", "%s/boards/%d" % (DECK, board_id))
+    owner = b.get("owner")
+    out = {("user", owner.get("uid") if isinstance(owner, dict) else owner)}
+    for a in b.get("acl", []):
+        p = a.get("participant")
+        kind, name = (p.get("type"), p.get("primaryKey")) if isinstance(p, dict) else (a.get("type"), p)
+        out.add(("user" if kind == 0 else "group" if kind == 1 else str(kind), name))
+    return out
 
 
 def deck_tickets(sub, rest):
@@ -531,11 +545,17 @@ def deck_tickets(sub, rest):
             api("PUT", "%s/boards/%d/stacks/%d/cards/%d/reorder" % (DECK, target["id"], stack, card["id"]),
                 {"order": 0, "stackId": stack})
         else:
+            # A move never widens who sees a card: the target board's audience must already see the source board.
+            wider = audience(target["id"]) - audience(card["boardId"])
+            if wider:
+                raise Fail("board %s is seen by %s, who do not see board %s: a move never widens who sees a card. "
+                           "Nothing was moved" % (target["title"], ", ".join("%s %s" % w for w in sorted(wider, key=str)), card["board"]))
             full_update(target["id"], stack, card)
         title = {s["id"]: s["title"] for s in api("GET", "%s/boards/%d/stacks" % (DECK, target["id"]))}.get(stack)
         out = card_out(dict(card, board=target["title"], boardId=target["id"], stack=title))
         if bead_of(card["title"]):
-            out["note"] = "a mirrored card: the mirror puts it back on its next run unless bd changes too"
+            out["note"] = ("a mirrored card: on a mirror board the mirror puts it back on its next run unless bd changes too; "
+                           "on any other board it is left alone and the mirror makes a new card")
         emit(out)
     elif sub == "search":
         n, rest = opt(rest, "-n")
@@ -545,10 +565,12 @@ def deck_tickets(sub, rest):
         q = urllib.parse.urlencode({"term": rest[0], "limit": n})
         titles = {b["id"]: b["title"] for b in deck_boards()}
         res = ocs_data(api("GET", "/ocs/v2.php/search/providers/search-deck-comment/search?" + q))
-        comments = []
+        comments, odd = [], 0
         for e in (res.get("entries") or []) if isinstance(res, dict) else []:
-            m = re.search(r"#/board/(\d+)/card/(\d+)/comments/(\d+)", e.get("resourceUrl") or "")
-            if m:
+            m = re.search(r"/board/(\d+)/card/(\d+)/comments/(\d+)", e.get("resourceUrl") or "")
+            if not m:
+                odd += 1
+            else:
                 bid, cid, mid = (int(x) for x in m.groups())
                 comments.append({"board": titles.get(bid, bid), "card": "%s-%d" % (titles.get(bid, bid), cid),
                                  "comment": mid, "by_on": e.get("title"), "message": e.get("subline")})
@@ -558,10 +580,14 @@ def deck_tickets(sub, rest):
             board = (c.get("relatedBoard") or {}).get("title", "?")
             out_cards.append({"card": card_name(dict(c, board=board)), "id": c["id"], "title": c["title"], "board": board,
                               "stack": (c.get("relatedStack") or {}).get("title")})
+        if odd:
+            sys.stderr.write("ncctl: %d comment hits had a link this version does not read; they are left out\n" % odd)
         emit({"comments": comments, "cards": out_cards})
     elif sub == "export":
+        if not rest:
+            raise Fail("usage: ncctl deck export BOARD [BOARD ...]: name the boards, so a copy never takes in a board by accident")
         boards = deck_boards()
-        chosen = [board_by_name(b, boards) for b in rest] if rest else [b for b in boards if not b.get("archived")]
+        chosen = [board_by_name(b, boards) for b in rest]
         out = ["# Deck comments: per board, per card, oldest first. Cards without comments are left out.", ""]
         for board in chosen:
             out += ["## %s (board %d)" % (board["title"], board["id"]), ""]

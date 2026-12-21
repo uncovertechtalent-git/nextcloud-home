@@ -26,6 +26,7 @@ class State:
         self.cards = {}       # id -> {"id", "title", "description", "stack", "archived", "order", "owner", "labels": [id], "done"}
         self.comments = {}    # card id -> [{"id", "message", "actorId", "creationDateTime"}]
         self.log = []
+        self.update_without_labels = False
         self.next = {"board": 4, "stack": 10, "card": 1000, "label": 100, "comment": 400}
 
     def new(self, kind):
@@ -33,9 +34,10 @@ class State:
         return self.next[kind]
 
     # helpers for tests
-    def add_board(self, title, acl=(), bid=None):
+    def add_board(self, title, acl=(), bid=None, owner="agent", deleted=False):
         bid = bid or self.new("board")
-        self.boards[bid] = {"title": title, "color": "0082c9", "archived": False, "acl": list(acl), "labels": {}}
+        self.boards[bid] = {"title": title, "color": "0082c9", "archived": False, "acl": list(acl), "labels": {},
+                            "owner": owner, "deletedAt": 1 if deleted else 0}
         return bid
 
     def add_stack(self, bid, title, order=0):
@@ -121,7 +123,8 @@ class Handler(BaseHTTPRequestHandler):
         st.log.append((m, self.path))
         if p == D + "/boards":
             if m == "GET":
-                return self._send([{"id": b, "title": v["title"], "archived": v["archived"]} for b, v in sorted(st.boards.items())])
+                return self._send([{"id": b, "title": v["title"], "archived": v["archived"], "deletedAt": v["deletedAt"],
+                                    "owner": {"uid": v["owner"]}} for b, v in sorted(st.boards.items())])
             return self._send({"id": st.add_board(body["title"])})
         mb = re.fullmatch(D + r"/boards/(\d+)(/.*)?", p)
         if mb:
@@ -130,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send({"message": "no board"}, 404)
             b = st.boards[bid]
             if rest == "" and m == "GET":
-                return self._send({"id": bid, "title": b["title"], "labels": [{"id": i, "title": t} for i, t in b["labels"].items()],
+                return self._send({"id": bid, "title": b["title"], "owner": {"uid": b["owner"]}, "labels": [{"id": i, "title": t} for i, t in b["labels"].items()],
                                    "acl": [{"type": t, "participant": {"type": t, "primaryKey": n_}} for t, n_ in b["acl"]]})
             if rest == "" and m == "PUT":
                 b["title"], b["color"], b["archived"] = body["title"], body["color"], body.get("archived", False)
@@ -160,6 +163,8 @@ class Handler(BaseHTTPRequestHandler):
                 card = st.cards.get(cid)
                 if card is None:
                     return self._send({"message": "no card"}, 404)
+                if verb is None and m == "GET":
+                    return self._send(st.card_json(card))
                 if m == "DELETE":
                     del st.cards[cid]
                     return self._send({})
@@ -189,7 +194,10 @@ class Handler(BaseHTTPRequestHandler):
                             lid = next((i for i, x in b["labels"].items() if x == t), None) or st.new("label")
                             b["labels"][lid] = t
                             card["labels"].append(lid)
-                    return self._send(st.card_json(card))
+                    out = st.card_json(card)
+                    if st.update_without_labels:  # to test a client that must not rely on labels in the answer
+                        out.pop("labels")
+                    return self._send(out)
             return self._send({"message": "not here"}, 404)
         mo = re.fullmatch(O + r"/cards/(\d+)/comments(?:/(\d+))?", p)
         if mo:

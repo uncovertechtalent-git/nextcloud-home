@@ -179,6 +179,28 @@ class DeckTicketTest(unittest.TestCase):
         self.ok("move", "House-857", "Done")
         self.assertEqual(self.st.stack_title(self.hand), "Done")
 
+    def test_move_never_widens_who_sees_a_card(self):
+        self.st.add_stack(self.house, "Waiting", 2)
+        rc, out, err = self.run_cli("move", "proj-4f2a", "Waiting", "--board", "House")
+        self.assertEqual(rc, 1)
+        self.assertIn("seen by group house", err)
+        self.assertEqual(self.st.board_of(self.bead), self.cio)
+        other = self.st.add_board("Elsewhere", acl=[(1, "admin")], owner="someone")
+        self.st.add_stack(other, "Ready")
+        rc, out, err = self.run_cli("move", "proj-4f2a", "Ready", "--board", "Elsewhere")
+        self.assertEqual(rc, 1)
+        self.assertIn("user someone", err)  # the owner of a board sees all of it
+        self.assertEqual(self.st.writes(), [])
+        rc, out, err = self.run_cli("export")
+        self.assertEqual(rc, 1)
+        self.assertIn("name the boards", err)
+
+    def test_two_boards_with_one_title(self):
+        self.st.add_board("House", acl=[(1, "admin")])
+        rc, out, err = self.run_cli("comments", "House-857")
+        self.assertEqual(rc, 1)
+        self.assertIn("2 boards are called House", err)
+
     # --- search and export ------------------------------------------------------
 
     def test_search_comments_and_cards(self):
@@ -194,7 +216,7 @@ class DeckTicketTest(unittest.TestCase):
         self.st.add_comment(self.bead, "[CEO] first\nsecond line")
         self.st.add_comment(self.old, "[CTO] on an archived card")
         self.st.add_comment(self.d61, "yes", actor="boss")
-        out = self.ok("export")
+        out = self.ok("export", "House", "Desck", "CIO")
         self.assertIn("## CIO (board %d)" % self.cio, out)
         self.assertIn("### proj-4f2a · Ticket build", out)
         self.assertIn("  second line", out)

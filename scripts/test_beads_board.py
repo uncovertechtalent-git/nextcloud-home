@@ -241,6 +241,57 @@ class BeadsBoardTest(unittest.TestCase):
         for title in ("IT", "Finance", "House", "Desck"):
             self.assertNotIn(title, [b["title"] for b in self.st.boards.values()])
 
+    def test_a_board_someone_else_owns_or_a_deleted_one_is_not_used(self):
+        bid = self.st.add_board("CISO", acl=[(1, "admin")], owner="someone")
+        self.st.add_stack(bid, "Ready")
+        self.st.add_board("CTO", acl=[(1, "admin")], deleted=True)
+        rc, out, err = self.run_cli([seat(ISSUES[0], "seat:ciso"), seat(ISSUES[1], "seat:cto")])
+        self.assertEqual(rc, 2)
+        self.assertIn("board CISO belongs to someone", err)
+        self.assertEqual(self.st.cards_on("CISO"), {})
+        live_cto = [b for b, v in self.st.boards.items() if v["title"] == "CTO" and not v["deletedAt"]]
+        self.assertEqual(len(live_cto), 1)  # a new CTO board; the deleted one did not count as a second
+        self.assertEqual(self.where("demo-a2"), [("CTO", "Blocked", False)])
+
+    def test_a_refused_target_keeps_the_card_where_it_is(self):
+        self.ok([seat(ISSUES[0], "seat:cio")])
+        cid = self.card("demo-a1", "CIO")["id"]
+        bid = self.st.board_id("CISO")
+        self.st.boards[bid]["acl"].append((0, "someone"))
+        rc, out, err = self.run_cli([seat(ISSUES[0], "seat:ciso")])
+        self.assertEqual(rc, 2)
+        self.assertIn("did keep demo-a1 on board CIO: board CISO was refused", out)
+        self.assertFalse(self.st.cards[cid]["archived"])
+
+    def test_labels_are_read_again_when_the_move_answer_has_none(self):
+        self.ok([seat(ISSUES[0], "seat:cio")])
+        cid = self.card("demo-a1", "CIO")["id"]
+        self.st.update_without_labels = True
+        self.ok([seat(ISSUES[0], "seat:cto", "desk:sre")])
+        self.assertEqual(self.st.label_titles(cid), ["P1", "sre", "task"])
+        self.st.log.clear()
+        self.st.update_without_labels = False
+        self.assertIn("unchanged 1", self.ok([seat(ISSUES[0], "seat:cto", "desk:sre")]))
+
+    def test_unknown_status_card_stays(self):
+        self.ok([ISSUES[0]])
+        cid = self.card("demo-a1")["id"]
+        out = self.ok([dict(ISSUES[0], status="pinned")])
+        self.assertIn("unknown status 1", out)
+        self.assertFalse(self.st.cards[cid]["archived"])
+
+    def test_unarchive_brings_back_the_card_with_the_comments(self):
+        self.ok([ISSUES[0]])
+        talked = self.card("demo-a1")["id"]
+        self.st.add_comment(talked, "[CIO] the thread")
+        newer = self.st.add_card(self.st.cards[talked]["stack"], "demo-a1 · newer copy")
+        self.ok([ISSUES[0]])  # the newer copy is archived as a duplicate
+        self.ok([dict(ISSUES[0], status="closed", closed_at=iso(30))])
+        self.assertTrue(self.st.cards[talked]["archived"] and self.st.cards[newer]["archived"])
+        self.ok([ISSUES[0]])
+        self.assertFalse(self.st.cards[talked]["archived"])
+        self.assertTrue(self.st.cards[newer]["archived"])
+
     def test_duplicate_cards_are_archived_and_the_one_with_comments_stays(self):
         self.ok([seat(ISSUES[0], "seat:cio")])
         mirror = self.card("demo-a1", "CIO")["id"]
