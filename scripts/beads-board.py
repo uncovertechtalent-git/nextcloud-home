@@ -43,8 +43,26 @@ anyone beyond SHARES, or that another account owns, is refused before any write 
 it. So no issue, and no issue labelled security, reaches a board that someone outside
 group admin sees.
 
+Blocking: a ticket waits for another ticket (bd dep, type blocks), for a card on
+the Desck or on House (label waits:D-74 or waits:House-938), or for somebody
+outside (label waits:outside, deferred to a date, the name in the description's
+first line). The first two become Deck's own dependencies, set on the waiting
+card and pointing to what it waits for, across boards too; the mirror only
+reads the Desck and House. A link set or removed by hand in Deck goes back to bd:
+the mirror prints "bd-apply: dep add|remove A B" or "bd-apply: label add|remove A
+waits:X" and the caller runs them as bd commands. Each link is judged against bd,
+Deck and the state of the last run (NC_BEADS_STATE): a link is removed only when
+both sides had it on the same two cards before, so a missing or broken state can
+only add links, and a run that would remove many stops (--allow-mass-unlink). When
+a waits: card is done, the label goes and the ticket is free. On the front: a label
+says who a ticket waits for (its seat, the decision, House, outside; the host's
+config NC_BEADS_CONFIG may name the people), "blocks others" marks a blocker, and
+a first line says "Frees when done:" with links, or "Waits for:" for somebody
+outside. Ids and seats only, never another ticket's title; a restricted card gets
+the labels and no lines. Each run also reports circles in the blocks links.
+
 Columns: Ready (open, nothing open blocking it), In progress, Blocked (open with
-an open "blocks" dependency, or under a blocked parent), Deferred, Done (closed in the last --done-days
+an open "blocks" dependency, a waits: card that is not done, or under a blocked parent), Deferred, Done (closed in the last --done-days
 days, default 14). Labels: priority (P0 to P4), issue type, desk. The issue's own
 labels, its parent and its dates are written into the card text.
 """
@@ -53,6 +71,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -88,6 +107,130 @@ KNOWN_STATUS = {"open", "in_progress", "blocked", "deferred", "closed"}
 # Stop instead of archiving more than this many mirror cards in one run (a filtered bd list would empty Done).
 ARCHIVE_LIMIT = (25, 0.2)   # (cards, share of the mirror's cards); --allow-mass-archive overrides
 PERMS = ncctl.PERMS
+
+# --- blocking -------------------------------------------------------------------------------------------------------
+# A ticket waits for another ticket (bd dep, type blocks), for a card on one of WAIT_BOARDS (label waits:D-74 or
+# waits:House-938), or for somebody outside (label waits:outside, deferred to a date, the name in the description's first
+# line). The mirror writes the first two as Deck's own dependencies: set on the waiting card, pointing to the card it
+# waits for. Links set or removed by hand in Deck go back to bd as "bd-apply:" lines that the caller runs. The mirror
+# only reads WAIT_BOARDS; nothing is ever written there.
+WAIT_BOARDS = {"D": "Desck", "House": "House"}           # waits:<key>-<number> -> board; D numbers are Desck item numbers
+WAITS_PREFIX = "waits for "
+BLOCKS_LABEL = "blocks others"
+OUTSIDE = "outside"
+LINK_COLOR = "c98879"
+# Stop before removing more than this many links in one run (a filtered input would look like links removed in bd).
+UNLINK_LIMIT = (3, 0.2)     # (links, share of the links agreed last time); --allow-mass-unlink overrides
+STACK = os.environ.get("NC_STACK") or os.path.dirname(HERE)
+STATE_FILE = os.environ.get("NC_BEADS_STATE") or os.path.join(STACK, "state", "beads-board-links.json")
+CONFIG_FILE = os.environ.get("NC_BEADS_CONFIG") or os.path.join(STACK, "beads-board.json")
+# The label that says who a ticket waits for, per kind of target. The host's config may name the people instead.
+DEFAULT_WAIT_LABELS = {"D": "waits for a decision", "House": "waits for House", OUTSIDE: "waits for outside"}
+
+
+def load_config():
+    """{"wait_labels": {...}, "public_url": "..."} from CONFIG_FILE; missing file: the defaults."""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        cfg = {}
+    except (OSError, ValueError) as e:
+        raise ncctl.Fail("cannot read the config %s: %s" % (CONFIG_FILE, e), 2)
+    labels = dict(DEFAULT_WAIT_LABELS, **(cfg.get("wait_labels") or {}))
+    if not all(isinstance(v, str) and v.startswith(WAITS_PREFIX) for v in labels.values()):
+        raise ncctl.Fail("each label in wait_labels must start with %r" % WAITS_PREFIX, 2)
+    return {"wait_labels": labels, "public_url": (cfg.get("public_url") or "").rstrip("/")}
+
+
+def blocks_of(issue):
+    """The issues this one waits for (bd dep, type blocks)."""
+    return [d.get("depends_on_id") for d in issue.get("dependencies") or []
+            if d.get("type") == "blocks" and d.get("issue_id", issue["id"]) == issue["id"] and d.get("depends_on_id")]
+
+
+def waits_of(issue):
+    """The waits: labels of an issue as target names: D-74, House-938, outside."""
+    out = []
+    for label in issue.get("labels") or []:
+        m = re.fullmatch(r"waits:(?:(%s)-(\d+)|(%s))" % ("|".join(map(re.escape, WAIT_BOARDS)), OUTSIDE), label)
+        if m:
+            out.append(OUTSIDE if m.group(3) else "%s-%s" % (m.group(1), m.group(2)))
+    return out
+
+
+def bad_waits(issue):
+    """waits: labels that name no kind of target this mirror knows (a typo such as waits:d-74)."""
+    good = set("waits:" + w for w in waits_of(issue))
+    return [l for l in issue.get("labels") or [] if l.startswith("waits:") and l not in good]
+
+
+def read_targets(boards):
+    """The cards a waits: label may name: {name: {"id", "boardId", "done"}}. Read only. Done means archived or in the
+    stack Done. A board that is missing or not single gives no targets, so no label of it is ever taken off."""
+    out = {}
+    for key, title in WAIT_BOARDS.items():
+        found = [b for b in boards if b["title"] == title and not b.get("archived") and not b.get("deletedAt")]
+        if len(found) != 1:
+            continue
+        bid = found[0]["id"]
+        for path, arch in (("stacks", False), ("stacks/archived", True)):
+            for s in ncctl.api("GET", "%s/boards/%d/%s" % (ncctl.DECK, bid, path)):
+                for c in s.get("cards") or []:
+                    if key == "D":
+                        m = re.match(r"(?:D-)?(\d+)\.\s", c.get("title", ""))
+                        name = "D-" + m.group(1) if m else None
+                    else:
+                        name = "%s-%d" % (key, c["id"])
+                    if name and (name not in out or out[name]["done"]):  # a live card wins over a done copy
+                        out[name] = {"id": c["id"], "boardId": bid, "done": arch or s["title"] == "Done", "archived": arch}
+    return out
+
+
+def cycles(items):
+    """Circles in the blocks links of the input, each as a list of issue ids that starts with its smallest id."""
+    graph = {i["id"]: [b for b in blocks_of(i)] for i in items}
+    found, seen = set(), set()
+    for start in sorted(graph):
+        stack = [(start, [start])]
+        while stack:
+            node, path = stack.pop()
+            for nxt in graph.get(node, []):
+                if nxt == start:
+                    loop = path[:]
+                    k = loop.index(min(loop))
+                    found.add(tuple(loop[k:] + loop[:k]))
+                elif nxt not in path and nxt not in seen and len(path) < 50:
+                    stack.append((nxt, path + [nxt]))
+        seen.add(start)
+    return [list(c) for c in sorted(found)]
+
+
+def load_state():
+    """What bd and Deck agreed on last time: ({"<issue>|<target>": [waiting card id, target card id]}, {waits: cards seen
+    done}, warning). A missing or broken file is an empty state, which can only add links: a link is removed only when
+    both runs saw the same pair, and a Desck card frees nobody before it has been seen done twice."""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        links = data.get("links") if isinstance(data, dict) else None
+        done = data.get("done", []) if isinstance(data, dict) else None
+        if isinstance(links, dict) and all(isinstance(v, list) and len(v) == 2 for v in links.values()) \
+                and isinstance(done, list):
+            return {k: [int(v[0]), int(v[1])] for k, v in links.items()}, {str(d) for d in done}, None
+        return {}, set(), "the state file %s has an unknown shape: starting empty, so this run only adds links" % STATE_FILE
+    except FileNotFoundError:
+        return {}, set(), None
+    except (OSError, ValueError, TypeError) as e:
+        return {}, set(), "the state file %s cannot be read (%s): starting empty, so this run only adds links" % (STATE_FILE, e)
+
+
+def save_state(links, done):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"version": 2, "links": dict(sorted(links.items())), "done": sorted(done)}, f, indent=1)
+    os.replace(tmp, STATE_FILE)
 
 
 def mirror_boards():
@@ -135,7 +278,7 @@ def parse_time(value):
         return None
 
 
-def column(issue, open_ids, now, done_days):
+def column(issue, open_ids, now, done_days, waiting=frozenset()):
     status = issue.get("status")
     if status == "closed":
         closed = parse_time(issue.get("closed_at") or issue.get("updated_at"))
@@ -148,18 +291,18 @@ def column(issue, open_ids, now, done_days):
         return "?"
     blockers = [d.get("depends_on_id") for d in issue.get("dependencies") or []
                 if d.get("type") == "blocks" and d.get("issue_id", issue["id"]) == issue["id"]]
-    if status == "blocked" or any(b in open_ids for b in blockers):
+    if status == "blocked" or any(b in open_ids for b in blockers) or issue["id"] in waiting:
         return "Blocked"
     return "Ready"
 
 
-def columns(items, now, done_days):
+def columns(items, now, done_days, waiting=frozenset()):
     """{issue id: column} for every issue shown on some board, worked out over the whole input (a parent may sit on
-    another board). Issues with an unknown status are left out."""
+    another board). Issues with an unknown status are left out. waiting: issues that wait for a card that is not done."""
     open_ids = {i["id"] for i in items if i.get("status") != "closed"}
     want = {}
     for issue in items:
-        col = column(issue, open_ids, now, done_days)
+        col = column(issue, open_ids, now, done_days, waiting)
         if col and col != "?":
             want[issue["id"]] = (col, issue)
     # As bd does: an open issue whose parent is blocked is blocked too, down the whole tree.
@@ -179,7 +322,8 @@ def restricted(issue):
     return bool(RESTRICTED & set(issue.get("labels") or []))
 
 
-def card_text(issue):
+def card_text(issue, extra=""):
+    """The card text. extra (lines about blocking) goes first, so it is what a reader sees; a restricted card gets none."""
     if restricted(issue):
         # Title (on the card), state and where the detail is. Nothing from the description, acceptance or notes.
         return "**%s** · state: %s  \nDetail in the vault: `bd show %s`" % (issue["id"], issue.get("status") or "?", issue["id"])
@@ -200,7 +344,7 @@ def card_text(issue):
     text = "\n\n".join(parts)
     if len(text) > TEXT_LIMIT:
         text = text[:TEXT_LIMIT].rstrip() + "\n\n[cut at %d characters; full text: bd show %s]" % (TEXT_LIMIT, issue["id"])
-    return text
+    return extra + "\n\n" + text if extra else text
 
 
 def card_title(issue):
@@ -322,14 +466,32 @@ def read_cards(bid, title, known):
     return live, archived
 
 
-def sync(items, dry, done_days, now=None, allow_mass_archive=False):
-    """Mirror the issues onto their boards. Returns [(board title, board id or None, actions, counts, error or None)]."""
+def sync(items, dry, done_days, now=None, allow_mass_archive=False, allow_mass_unlink=False):
+    """Mirror the issues onto their boards. Returns ([(board title, board id or None, actions, counts, error or None)],
+    the bd-apply lines for the caller)."""
     api, deck = ncctl.api, ncctl.DECK
     now = now or datetime.datetime.now(datetime.timezone.utc)
+    cfg = load_config()
     by_id = {i["id"]: i for i in items}
     known = set(by_id)
-    cols = columns(items, now, done_days)
     boards = api("GET", deck + "/boards")
+    targets = read_targets(boards)
+    state, seen_done, warn = load_state()
+    # A waits: card frees its tickets when it is archived, or done on House, or seen done on the Desck in two runs in a
+    # row: a Desck card moved to Done by hand goes back on page-board.py's next run, and that must free nobody.
+    for name, t in targets.items():
+        t["free"] = t["done"] and (t["archived"] or not name.startswith("D-") or name in seen_done)
+    open_ids = {i["id"] for i in items if i.get("status") != "closed"}
+    # An issue waits while one of its waits: cards is not free, or cannot be found (a typo blocks until it is fixed).
+    waiting = {i["id"] for i in items for w in waits_of(i)
+               if w != OUTSIDE and (w not in targets or not targets[w]["free"])}
+    cols = columns(items, now, done_days, waiting)
+    frees = {}  # blocker id -> the open issues that wait for it
+    for i in items:
+        if i["id"] in open_ids:
+            for b in blocks_of(i):
+                if b in open_ids:
+                    frees.setdefault(b, []).append(i["id"])
     result, infos = [], {}
     for board_def in mirror_boards():
         actions = []
@@ -355,6 +517,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
             live.setdefault(k, []).extend(v)
         for k, v in ar.items():
             archived.setdefault(k, []).extend(v)
+    seen_ids = {c["id"] for group in list(live.values()) + list(archived.values()) for c in group}
 
     # Before any card is written: would this run archive a large share of the mirror's cards?
     gone = [iid for iid in live if iid not in cols and column(by_id[iid], set(), now, done_days) != "?"]
@@ -385,17 +548,64 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
             live[iid] = cards[:1]
     unarchived = set()
     # An issue that is shown again gets its archived card back (newest one), with its comments.
+    def enriched(card):
+        """The card read on its own: Deck's archived listing has no comment count and no dependencies."""
+        got = api("GET", card_url(card))
+        return dict(card, **{k: got[k] for k in ("commentsCount", "dependentCards", "labels") if isinstance(got, dict) and k in got})
+
     for iid in sorted(cols):
         if iid not in live and iid in archived:
+            copies = [enriched(c) for c in archived[iid]] if len(archived[iid]) > 1 else archived[iid]
             # the card with the most comments, so a thread is never split between two cards; then the newest
-            card = min(archived[iid], key=lambda c: (-(c.get("commentsCount") or 0), -c["id"]))
+            card = min(copies, key=lambda c: (-(c.get("commentsCount") or 0), -c["id"]))
             if card["board"] not in ok:
                 continue
             act(card["board"], "unarchive %s" % iid, "unarchive")
+            card = dict(card, archived=False)
             if not dry:
                 api("PUT", card_url(card) + "/unarchive")
-            live[iid] = [dict(card, archived=False)]
+                card = enriched(card)  # with its real dependencies, so its links are judged on what Deck holds
+            else:
+                card["dependentCards"] = None  # not read: its links are not judged in a dry run
+            live[iid] = [card]
             unarchived.add(card["id"])
+    def link(iid):
+        """[id](url) (Seat) for a ticket, by where its card is now; the plain id while it has no card."""
+        card = (live.get(iid) or [None])[0]
+        seat = route(by_id[iid])[0]
+        if not card or not card.get("id") or not card.get("boardId"):
+            return "%s (%s)" % (iid, seat)
+        return "[%s](%s/apps/deck/board/%d/card/%d) (%s)" % (iid, cfg["public_url"], card["boardId"], card["id"], seat)
+
+    def front(issue):
+        """(labels, first lines) that say who an open ticket waits for and which tickets it frees. Ids and seats only,
+        never another ticket's title; a restricted card gets the labels and no lines."""
+        if issue["id"] not in open_ids:
+            return [], ""
+        labels, lines = [], []
+        for b in blocks_of(issue):
+            if b in open_ids:
+                labels.append(WAITS_PREFIX + route(by_id[b])[0])
+        for w in waits_of(issue):
+            if w == OUTSIDE:
+                labels.append(cfg["wait_labels"][OUTSIDE])
+                first = ((issue.get("description") or "").strip().splitlines() or ["(name it in the first line)"])[0]
+                lines.append("**Waits for:** %s" % first.strip())
+                if issue.get("defer_until"):
+                    lines.append("**Look again on:** %s." % issue["defer_until"][:10])
+            elif w not in targets or not targets[w]["free"]:
+                labels.append(cfg["wait_labels"][w.split("-", 1)[0]])
+        mine = sorted(frees.get(issue["id"], []))
+        if mine:
+            labels.append(BLOCKS_LABEL)
+            parts = [link(x) for x in mine]
+            lines.insert(0, "**Frees when done:** %s." % (parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]))
+        return sorted(set(labels)), "\n\n".join(lines)
+
+    def by_priority(iid):
+        issue = by_id[iid]
+        return (issue.get("priority") if isinstance(issue.get("priority"), int) else 9, iid)
+
     # A card on another board than its issue's route moves there: same card id, so the comments stay.
     for iid in sorted(cols):
         if iid not in live:
@@ -410,8 +620,9 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
         bid, stacks, _ = infos[target]
         col = cols[iid]
         act(target, "move %s from board %s to %s (%s), comments stay" % (iid, card["board"], target, col), "move")
-        moved = dict(card, title=card_title(by_id[iid]), description=card_text(by_id[iid]), board=target, boardId=bid,
-                     stack=col, stackId=stacks.get(col))
+        moved = dict(card, title=card_title(by_id[iid]), board=target, boardId=bid, stack=col, stackId=stacks.get(col))
+        live[iid] = [moved]
+        moved["description"] = card_text(by_id[iid], front(by_id[iid])[1])
         if not dry:
             owner = card.get("owner")
             owner = owner.get("uid") if isinstance(owner, dict) else (owner or ncctl.USER)
@@ -424,25 +635,23 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
             moved["labels"] = resp.get("labels") or []
         live[iid] = [moved]
 
-    def by_priority(iid):
-        issue = by_id[iid]
-        return (issue.get("priority") if isinstance(issue.get("priority"), int) else 9, iid)
-
     managed = {"P%d" % p for p in PRIORITY_COLORS} | set(TYPE_COLORS) | {d for i in items for d in desks(i)} | \
-        {s[2] for s in SEATS if s[2]}
+        {s[2] for s in SEATS if s[2]} | {BLOCKS_LABEL} | set(cfg["wait_labels"].values())
     for b in ok:
         bid, stacks, labels = infos[b]
         counts = per[b][3]
         mine = sorted((iid for iid in cols if route(by_id[iid])[0] == b), key=by_priority)
         for order, iid in enumerate(mine):
             issue, col = by_id[iid], cols[iid]
-            title, text, lab = card_title(issue), card_text(issue), wanted_labels(issue)
+            flabels, ftext = front(issue)
+            title, text, lab = card_title(issue), card_text(issue, ftext), wanted_labels(issue) + flabels
 
             def label_id(name):
                 if name not in labels:
                     act(b, "create label %s" % name)
                     if not dry:
-                        labels[name] = api("POST", "%s/boards/%d/labels" % (deck, bid), {"title": name, "color": DESK_COLOR})["id"]
+                        color = LINK_COLOR if name.startswith(WAITS_PREFIX) or name == BLOCKS_LABEL else DESK_COLOR
+                        labels[name] = api("POST", "%s/boards/%d/labels" % (deck, bid), {"title": name, "color": color})["id"]
                 return labels.get(name)
 
             if iid not in live:
@@ -453,6 +662,8 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
                     for l in lab:
                         api("PUT", "%s/boards/%d/stacks/%d/cards/%d/assignLabel" % (deck, bid, stacks[col], card["id"]),
                             {"labelId": label_id(l)})
+                    live[iid] = [dict(card, stackId=stacks[col], stack=col, board=b, boardId=bid, dependentCards=[],
+                                      description=text)]
                 else:
                     for l in lab:
                         label_id(l)
@@ -468,6 +679,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
                     api("PUT", card_url(card), {"title": title, "type": "plain", "owner": owner, "description": text,
                                                 "order": card.get("order", order), "duedate": card.get("duedate"),
                                                 "done": card.get("done")})
+                card["description"], card["title"] = text, title
             have_labels = {l.get("title"): l.get("id") for l in card.get("labels") or []}
             relabelled = False
             for l in lab:
@@ -478,7 +690,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
                     if not dry:
                         api("PUT", card_url(card) + "/assignLabel", {"labelId": lid})
             for l, lid in have_labels.items():
-                if l in managed and l not in lab:
+                if (l in managed or l.startswith(WAITS_PREFIX)) and l not in lab:
                     changed = relabelled = True
                     act(b, "unlabel %s %s" % (iid, l))
                     if not dry:
@@ -493,6 +705,21 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
                     api("PUT", card_url(card, stacks[col]) + "/reorder", {"order": order, "stackId": stacks[col]})
             if not changed:
                 counts["unchanged"] += 1
+    # A "Frees when done" line links to the cards it names; a card made later in this run had no id yet when the line
+    # was written. Now every card has one, so those lines are written once more, here, not on the next run.
+    if not dry:
+        for iid in sorted(frees):
+            card = (live.get(iid) or [None])[0]
+            issue = by_id.get(iid)
+            if card and issue and iid in cols and route(issue)[0] in ok and not restricted(issue):
+                text = card_text(issue, front(issue)[1])
+                if (card.get("description") or "") != text:
+                    owner = card.get("owner")
+                    owner = owner.get("uid") if isinstance(owner, dict) else (owner or ncctl.USER)
+                    api("PUT", card_url(card), {"title": card["title"], "type": "plain", "owner": owner, "description": text,
+                                                "order": card.get("order", 0), "duedate": card.get("duedate"),
+                                                "done": card.get("done")})
+                    card["description"] = text
     # A restricted issue's other cards (archived, or of an issue that is not shown) lose their text too: an issue can be
     # labelled security long after its card was archived. Deck edits an archived card in place; it stays archived.
     rest = [c for cards in archived.values() for c in cards if c["id"] not in unarchived] + \
@@ -513,7 +740,150 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False):
             act(card["board"], "archive card %s" % card["title"][:70], "archive")
             if not dry:
                 api("PUT", card_url(card) + "/archive")
-    return result
+    live_now = {iid: cards for iid, cards in live.items() if iid not in gone}
+    for i in items:
+        for label in bad_waits(i):
+            per[route(i)[0]][2].append("check %s: %s names no kind of card this mirror knows (waits:D-74, waits:House-938, "
+                                       "waits:outside)" % (i["id"], label))
+    link_result, bd_lines = sync_links(items, live_now, seen_ids, targets, dry, allow_mass_unlink,
+                                       (state, seen_done, warn))
+    return result + [link_result], bd_lines
+
+
+def sync_links(items, live, seen_ids, targets, dry, allow_mass_unlink=False, loaded=None):
+    """Deck dependencies <-> bd: blocks links between tickets, and waits: labels that name a Desck or House card.
+
+    Each link is judged by three facts: is it in bd, is it in Deck, and did both have it last time on the same two cards.
+      in bd and in Deck               agreed: kept, remembered
+      in bd only, remembered          removed by hand in Deck: removed in bd
+      in bd only, not remembered      new in bd: set in Deck
+      in Deck only, remembered        removed in bd: removed in Deck
+      in Deck only, not remembered    set by hand in Deck: added to bd
+    Only links whose waiting card is live on a mirror board that this run read, and whose target is a live mirror card
+    or a waits: card that is not done, are judged; for any other the remembered state stays as it is. A waits: card that
+    is free frees the ticket: its label goes in bd and its link in Deck. A card whose dependencies Deck did not give is
+    not judged. Returns (result row, bd-apply lines)."""
+    actions, bd_lines = [], []
+    counts = {"kept": 0, "set in Deck": 0, "removed in Deck": 0, "to bd add": 0, "to bd remove": 0, "freed": 0,
+              "not judged": 0, "failed": 0, "cycles": 0}
+    by_id = {i["id"]: i for i in items}
+    state, seen_done, warn = loaded if loaded else load_state()
+    if warn:
+        actions.append(warn)
+    card_of = {iid: cards[0] for iid, cards in live.items() if cards and cards[0].get("id")}
+    name_of = {c["id"]: iid for iid, c in card_of.items()}
+    for name, t in targets.items():
+        name_of.setdefault(t["id"], name)
+    for cid in seen_ids:  # other mirror cards (archived, or archived as a duplicate in this run): known, never judged
+        name_of.setdefault(cid, None)
+
+    def target_card(name):
+        if name in card_of:
+            return card_of[name]["id"]
+        t = targets.get(name)
+        return t["id"] if t and not t["free"] else None
+
+    plan = []  # (kind, issue, target, waiting card id, target card id)
+    new_state = dict(state)
+    judged = 0  # remembered links whose waiting card is judged in this run: the base of the unlink limit
+    for iid, card in sorted(card_of.items()):
+        issue = by_id[iid]
+        if card.get("dependentCards") is None:
+            # Deck gave no dependencies for this card (a listing that is not enriched): no link of it is judged, and
+            # what is remembered stays, so nothing is read as removed.
+            counts["not judged"] += 1
+            continue
+        judged += sum(1 for k in state if k.startswith(iid + "|"))
+        in_bd = {b for b in blocks_of(issue)} | {w for w in waits_of(issue) if w != OUTSIDE}
+        in_deck = set()
+        for dep in card.get("dependentCards") or []:
+            dep = dep.get("id") if isinstance(dep, dict) else dep
+            if dep in name_of:
+                if name_of[dep]:
+                    in_deck.add(name_of[dep])
+            else:
+                actions.append("leave %s -> card %s: not a ticket or a waits: card, so not in bd" % (iid, dep))
+        for w in sorted(waits_of(issue)):  # a waits: card that is free frees the ticket
+            if w != OUTSIDE and w in targets and targets[w]["free"]:
+                plan.append(("free", iid, w, card["id"], targets[w]["id"]))
+                in_bd.discard(w)
+                in_deck.discard(w)
+            elif w != OUTSIDE and w not in targets:
+                actions.append("check %s: waits:%s names no card on board %s" % (iid, w, WAIT_BOARDS[w.split("-", 1)[0]]))
+        for t in sorted(in_bd | in_deck):
+            tc = target_card(t)
+            if tc is None:
+                continue  # its card is archived, missing or done: not judged
+            key = "%s|%s" % (iid, t)
+            remembered = state.get(key) == [card["id"], tc]
+            if t in in_bd and t in in_deck:
+                counts["kept"] += 1
+                new_state[key] = [card["id"], tc]
+            elif t in in_bd:
+                plan.append(("bd-remove" if remembered else "deck-add", iid, t, card["id"], tc))
+            else:
+                plan.append(("deck-remove" if remembered else "bd-add", iid, t, card["id"], tc))
+        # remembered links of this card that neither side has any more
+        for key in [k for k in state if k.startswith(iid + "|")]:
+            t = key.split("|", 1)[1]
+            if t not in in_bd and t not in in_deck and target_card(t) is not None:
+                new_state.pop(key, None)
+
+    removals = sum(1 for p in plan if p[0] in ("bd-remove", "deck-remove", "free"))
+    if removals > max(UNLINK_LIMIT[0], UNLINK_LIMIT[1] * judged) and not allow_mass_unlink:
+        err = ncctl.Fail("this run would remove %d of %d links (frees included); was the input filtered, or were many "
+                         "Desck or House cards archived at once? Pass --allow-mass-unlink if the removals are real. No link "
+                         "was changed" % (removals, judged), 2)
+        return ["links", None, actions, counts, err], []
+
+    ocs = "/ocs/v2.php/apps/deck/api/v1.0/cards/%d/dependentCards/%d"
+
+    def holds(resp, ct):
+        """Deck's answer shows the link: only then is it remembered as agreed."""
+        deps = ncctl.ocs_data(resp).get("dependentCards") if isinstance(resp, dict) else None
+        return isinstance(deps, list) and ct in [d.get("id") if isinstance(d, dict) else d for d in deps]
+
+    for kind, iid, t, cw, ct in plan:
+        label = t if t in by_id else "waits:" + t
+        try:
+            if kind == "deck-add":
+                actions.append("set in Deck: %s waits for %s" % (iid, t))
+                counts["set in Deck"] += 1
+                if not dry:
+                    if holds(ncctl.api("POST", ocs % (cw, ct)), ct):
+                        new_state["%s|%s" % (iid, t)] = [cw, ct]
+                    else:
+                        actions.append("not remembered: Deck's answer does not show %s -> %s" % (iid, t))
+            elif kind == "deck-remove":
+                actions.append("remove in Deck: %s no longer waits for %s (removed in bd)" % (iid, t))
+                counts["removed in Deck"] += 1
+                if not dry:
+                    ncctl.api("DELETE", ocs % (cw, ct))
+                    new_state.pop("%s|%s" % (iid, t), None)
+            elif kind == "bd-add":
+                actions.append("to bd: %s waits for %s (set by hand in Deck)" % (iid, t))
+                counts["to bd add"] += 1
+                bd_lines.append("dep add %s %s" % (iid, t) if t in by_id else "label add %s %s" % (iid, label))
+            elif kind == "bd-remove":  # stays remembered until bd shows it gone, so a lost bd-apply line is sent again
+                actions.append("to bd: %s no longer waits for %s (removed by hand in Deck)" % (iid, t))
+                counts["to bd remove"] += 1
+                bd_lines.append("dep remove %s %s" % (iid, t) if t in by_id else "label remove %s %s" % (iid, label))
+            elif kind == "free":
+                actions.append("free %s: %s is done" % (iid, t))
+                counts["freed"] += 1
+                bd_lines.append("label remove %s %s" % (iid, label))
+                if not dry and ct in [d.get("id") if isinstance(d, dict) else d for d in card_of[iid].get("dependentCards") or []]:
+                    ncctl.api("DELETE", ocs % (cw, ct))
+                new_state.pop("%s|%s" % (iid, t), None)
+        except ncctl.Fail as e:  # one link that fails stops no other, and the state is still saved
+            counts["failed"] += 1
+            actions.append("failed: %s %s -> %s: %s" % (kind, iid, t, str(e)[:200]))
+    for loop in cycles(items):
+        counts["cycles"] += 1
+        actions.append("cycle: %s" % " -> ".join(loop + loop[:1]))
+    if not dry:
+        save_state(new_state, {name for name, t in targets.items() if t["done"]})
+    return ["links", None, actions, counts, None], bd_lines
 
 
 def main(argv):
@@ -521,7 +891,8 @@ def main(argv):
     dry = "--dry-run" in argv
     verbose = "--verbose" in argv
     mass = "--allow-mass-archive" in argv or "--allow-mass-delete" in argv  # the old name still works
-    usage = "usage: beads-board.py FILE|- [--dry-run] [--verbose] [--done-days=N] [--allow-mass-archive]"
+    unlink = "--allow-mass-unlink" in argv
+    usage = "usage: beads-board.py FILE|- [--dry-run] [--verbose] [--done-days=N] [--allow-mass-archive] [--allow-mass-unlink]"
     done_days = 14
     for a in argv:
         if a.startswith("--done-days="):
@@ -532,7 +903,8 @@ def main(argv):
             if done_days < 0:
                 print("--done-days wants a whole number of days, 0 or more\n" + usage, file=sys.stderr)
                 return 64
-        elif a.startswith("--") and a not in ("--dry-run", "--verbose", "--allow-mass-archive", "--allow-mass-delete"):
+        elif a.startswith("--") and a not in ("--dry-run", "--verbose", "--allow-mass-archive", "--allow-mass-delete",
+                                              "--allow-mass-unlink"):
             print("unknown option %s\n%s" % (a, usage), file=sys.stderr)
             return 64
     if len(args) != 1:
@@ -540,7 +912,7 @@ def main(argv):
         return 64
     try:
         items = load(args[0])
-        result = sync(items, dry, done_days, allow_mass_archive=mass)
+        result, bd_lines = sync(items, dry, done_days, allow_mass_archive=mass, allow_mass_unlink=unlink)
     except ncctl.Fail as e:
         print("beads-board: %s" % e, file=sys.stderr)
         return e.code
@@ -557,6 +929,9 @@ def main(argv):
                                          ", ".join("%s %d" % kv for kv in counts.items())))
         if bid:
             print("board id %d" % bid)
+    # For the caller on the machine that holds bd: one change per line, run as "bd <line>". Ids only, never text.
+    for line in bd_lines:  # a dry run prints them under another name, so no caller runs them
+        print(("would bd-apply: " if dry else "bd-apply: ") + line)
     return code
 
 

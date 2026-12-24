@@ -150,8 +150,8 @@ class DeckTicketTest(unittest.TestCase):
         self.st.add_comment(self.bead, "[CEO] hi")
         self.st.log.clear()
         self.ok("inbox", "CIO")
-        comment_reads = [p for m, p in self.st.log if "/comments" in p]
-        self.assertEqual(len(comment_reads), 1)
+        comment_reads = sorted(int(p.split("/cards/")[1].split("/")[0]) for m, p in self.st.log if "/comments" in p)
+        self.assertEqual(comment_reads, sorted([self.bead, self.old]))  # the card with comments, and the archived one
 
     # --- ticket and move ------------------------------------------------------
 

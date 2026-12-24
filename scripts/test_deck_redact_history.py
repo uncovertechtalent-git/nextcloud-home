@@ -78,6 +78,7 @@ class RedactHistoryTest(unittest.TestCase):
 
     def cli(self, script, issues, *args, db_exec=None):
         env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.port, NC_PASSWORD_FILE=self.pw,
+                   NC_BEADS_STATE=os.path.join(self.tmp.name, "links.json"), NC_BEADS_CONFIG=os.path.join(self.tmp.name, "cfg.json"),
                    NC_DB_EXEC=db_exec or "%s -I %s %s" % (sys.executable, self.fake_db, self.db))
         p = subprocess.run([sys.executable, "-I", script, "-", *args], input=json.dumps(issues).encode(),
                            capture_output=True, env=env, timeout=60)

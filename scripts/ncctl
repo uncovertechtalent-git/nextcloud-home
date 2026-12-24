@@ -432,7 +432,9 @@ def card_comments(cid, after=0):
 
 
 def has_comments(card):
-    return card.get("commentsCount") is None or card["commentsCount"] > 0
+    """False only when Deck says the card has none. Deck's archived listing gives every card 0 (it is not enriched), so an
+    archived card is always read."""
+    return card.get("archived") or card.get("commentsCount") is None or card["commentsCount"] > 0
 
 
 def sender(message):
