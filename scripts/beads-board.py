@@ -159,6 +159,12 @@ def waits_of(issue):
     return out
 
 
+def bad_waits(issue):
+    """waits: labels that name no kind of target this mirror knows (a typo such as waits:d-74)."""
+    good = set("waits:" + w for w in waits_of(issue))
+    return [l for l in issue.get("labels") or [] if l.startswith("waits:") and l not in good]
+
+
 def read_targets(boards):
     """The cards a waits: label may name: {name: {"id", "boardId", "done"}}. Read only. Done means archived or in the
     stack Done. A board that is missing or not single gives no targets, so no label of it is ever taken off."""
@@ -177,7 +183,7 @@ def read_targets(boards):
                     else:
                         name = "%s-%d" % (key, c["id"])
                     if name and (name not in out or out[name]["done"]):  # a live card wins over a done copy
-                        out[name] = {"id": c["id"], "boardId": bid, "done": arch or s["title"] == "Done"}
+                        out[name] = {"id": c["id"], "boardId": bid, "done": arch or s["title"] == "Done", "archived": arch}
     return out
 
 
@@ -201,26 +207,29 @@ def cycles(items):
 
 
 def load_state():
-    """The links that bd and Deck agreed on last time: {"<issue>|<target>": [waiting card id, target card id]}. A missing
-    or broken file is an empty state, which can only add links: a link is removed only when both runs saw the same pair."""
+    """What bd and Deck agreed on last time: ({"<issue>|<target>": [waiting card id, target card id]}, {waits: cards seen
+    done}, warning). A missing or broken file is an empty state, which can only add links: a link is removed only when
+    both runs saw the same pair, and a Desck card frees nobody before it has been seen done twice."""
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             data = json.load(f)
         links = data.get("links") if isinstance(data, dict) else None
-        if isinstance(links, dict) and all(isinstance(v, list) and len(v) == 2 for v in links.values()):
-            return {k: [int(v[0]), int(v[1])] for k, v in links.items()}, None
-        return {}, "the state file %s has an unknown shape: starting empty, so this run only adds links" % STATE_FILE
+        done = data.get("done", []) if isinstance(data, dict) else None
+        if isinstance(links, dict) and all(isinstance(v, list) and len(v) == 2 for v in links.values()) \
+                and isinstance(done, list):
+            return {k: [int(v[0]), int(v[1])] for k, v in links.items()}, {str(d) for d in done}, None
+        return {}, set(), "the state file %s has an unknown shape: starting empty, so this run only adds links" % STATE_FILE
     except FileNotFoundError:
-        return {}, None
+        return {}, set(), None
     except (OSError, ValueError, TypeError) as e:
-        return {}, "the state file %s cannot be read (%s): starting empty, so this run only adds links" % (STATE_FILE, e)
+        return {}, set(), "the state file %s cannot be read (%s): starting empty, so this run only adds links" % (STATE_FILE, e)
 
 
-def save_state(links):
+def save_state(links, done):
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "links": dict(sorted(links.items()))}, f, indent=1)
+        json.dump({"version": 2, "links": dict(sorted(links.items())), "done": sorted(done)}, f, indent=1)
     os.replace(tmp, STATE_FILE)
 
 
@@ -467,10 +476,15 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False, allow_mass_u
     known = set(by_id)
     boards = api("GET", deck + "/boards")
     targets = read_targets(boards)
+    state, seen_done, warn = load_state()
+    # A waits: card frees its tickets when it is archived, or done on House, or seen done on the Desck in two runs in a
+    # row: a Desck card moved to Done by hand goes back on page-board.py's next run, and that must free nobody.
+    for name, t in targets.items():
+        t["free"] = t["done"] and (t["archived"] or not name.startswith("D-") or name in seen_done)
     open_ids = {i["id"] for i in items if i.get("status") != "closed"}
-    # An issue waits while one of its waits: cards is not done, or cannot be found (a typo blocks until it is fixed).
+    # An issue waits while one of its waits: cards is not free, or cannot be found (a typo blocks until it is fixed).
     waiting = {i["id"] for i in items for w in waits_of(i)
-               if w != OUTSIDE and (w not in targets or not targets[w]["done"])}
+               if w != OUTSIDE and (w not in targets or not targets[w]["free"])}
     cols = columns(items, now, done_days, waiting)
     frees = {}  # blocker id -> the open issues that wait for it
     for i in items:
@@ -503,6 +517,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False, allow_mass_u
             live.setdefault(k, []).extend(v)
         for k, v in ar.items():
             archived.setdefault(k, []).extend(v)
+    seen_ids = {c["id"] for group in list(live.values()) + list(archived.values()) for c in group}
 
     # Before any card is written: would this run archive a large share of the mirror's cards?
     gone = [iid for iid in live if iid not in cols and column(by_id[iid], set(), now, done_days) != "?"]
@@ -533,16 +548,26 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False, allow_mass_u
             live[iid] = cards[:1]
     unarchived = set()
     # An issue that is shown again gets its archived card back (newest one), with its comments.
+    def enriched(card):
+        """The card read on its own: Deck's archived listing has no comment count and no dependencies."""
+        got = api("GET", card_url(card))
+        return dict(card, **{k: got[k] for k in ("commentsCount", "dependentCards", "labels") if isinstance(got, dict) and k in got})
+
     for iid in sorted(cols):
         if iid not in live and iid in archived:
+            copies = [enriched(c) for c in archived[iid]] if len(archived[iid]) > 1 else archived[iid]
             # the card with the most comments, so a thread is never split between two cards; then the newest
-            card = min(archived[iid], key=lambda c: (-(c.get("commentsCount") or 0), -c["id"]))
+            card = min(copies, key=lambda c: (-(c.get("commentsCount") or 0), -c["id"]))
             if card["board"] not in ok:
                 continue
             act(card["board"], "unarchive %s" % iid, "unarchive")
+            card = dict(card, archived=False)
             if not dry:
                 api("PUT", card_url(card) + "/unarchive")
-            live[iid] = [dict(card, archived=False)]
+                card = enriched(card)  # with its real dependencies, so its links are judged on what Deck holds
+            else:
+                card["dependentCards"] = None  # not read: its links are not judged in a dry run
+            live[iid] = [card]
             unarchived.add(card["id"])
     def link(iid):
         """[id](url) (Seat) for a ticket, by where its card is now; the plain id while it has no card."""
@@ -568,7 +593,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False, allow_mass_u
                 lines.append("**Waits for:** %s" % first.strip())
                 if issue.get("defer_until"):
                     lines.append("**Look again on:** %s." % issue["defer_until"][:10])
-            elif w not in targets or not targets[w]["done"]:
+            elif w not in targets or not targets[w]["free"]:
                 labels.append(cfg["wait_labels"][w.split("-", 1)[0]])
         mine = sorted(frees.get(issue["id"], []))
         if mine:
@@ -665,7 +690,7 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False, allow_mass_u
                     if not dry:
                         api("PUT", card_url(card) + "/assignLabel", {"labelId": lid})
             for l, lid in have_labels.items():
-                if l in managed and l not in lab:
+                if (l in managed or l.startswith(WAITS_PREFIX)) and l not in lab:
                     changed = relabelled = True
                     act(b, "unlabel %s %s" % (iid, l))
                     if not dry:
@@ -716,11 +741,16 @@ def sync(items, dry, done_days, now=None, allow_mass_archive=False, allow_mass_u
             if not dry:
                 api("PUT", card_url(card) + "/archive")
     live_now = {iid: cards for iid, cards in live.items() if iid not in gone}
-    link_result, bd_lines = sync_links(items, live_now, archived, targets, dry, allow_mass_unlink)
+    for i in items:
+        for label in bad_waits(i):
+            per[route(i)[0]][2].append("check %s: %s names no kind of card this mirror knows (waits:D-74, waits:House-938, "
+                                       "waits:outside)" % (i["id"], label))
+    link_result, bd_lines = sync_links(items, live_now, seen_ids, targets, dry, allow_mass_unlink,
+                                       (state, seen_done, warn))
     return result + [link_result], bd_lines
 
 
-def sync_links(items, live, archived, targets, dry, allow_mass_unlink=False):
+def sync_links(items, live, seen_ids, targets, dry, allow_mass_unlink=False, loaded=None):
     """Deck dependencies <-> bd: blocks links between tickets, and waits: labels that name a Desck or House card.
 
     Each link is judged by three facts: is it in bd, is it in Deck, and did both have it last time on the same two cards.
@@ -731,32 +761,39 @@ def sync_links(items, live, archived, targets, dry, allow_mass_unlink=False):
       in Deck only, not remembered    set by hand in Deck: added to bd
     Only links whose waiting card is live on a mirror board that this run read, and whose target is a live mirror card
     or a waits: card that is not done, are judged; for any other the remembered state stays as it is. A waits: card that
-    is done frees the ticket: its label goes in bd and its link in Deck. Returns (result row, bd-apply lines)."""
+    is free frees the ticket: its label goes in bd and its link in Deck. A card whose dependencies Deck did not give is
+    not judged. Returns (result row, bd-apply lines)."""
     actions, bd_lines = [], []
     counts = {"kept": 0, "set in Deck": 0, "removed in Deck": 0, "to bd add": 0, "to bd remove": 0, "freed": 0,
-              "cycles": 0}
+              "not judged": 0, "failed": 0, "cycles": 0}
     by_id = {i["id"]: i for i in items}
-    state, warn = load_state()
+    state, seen_done, warn = loaded if loaded else load_state()
     if warn:
         actions.append(warn)
     card_of = {iid: cards[0] for iid, cards in live.items() if cards and cards[0].get("id")}
     name_of = {c["id"]: iid for iid, c in card_of.items()}
     for name, t in targets.items():
         name_of.setdefault(t["id"], name)
-    for cards in archived.values():  # known, so a link to them is not reported as foreign; never judged
-        for c in cards:
-            name_of.setdefault(c["id"], None)
+    for cid in seen_ids:  # other mirror cards (archived, or archived as a duplicate in this run): known, never judged
+        name_of.setdefault(cid, None)
 
     def target_card(name):
         if name in card_of:
             return card_of[name]["id"]
         t = targets.get(name)
-        return t["id"] if t and not t["done"] else None
+        return t["id"] if t and not t["free"] else None
 
     plan = []  # (kind, issue, target, waiting card id, target card id)
     new_state = dict(state)
+    judged = 0  # remembered links whose waiting card is judged in this run: the base of the unlink limit
     for iid, card in sorted(card_of.items()):
         issue = by_id[iid]
+        if card.get("dependentCards") is None:
+            # Deck gave no dependencies for this card (a listing that is not enriched): no link of it is judged, and
+            # what is remembered stays, so nothing is read as removed.
+            counts["not judged"] += 1
+            continue
+        judged += sum(1 for k in state if k.startswith(iid + "|"))
         in_bd = {b for b in blocks_of(issue)} | {w for w in waits_of(issue) if w != OUTSIDE}
         in_deck = set()
         for dep in card.get("dependentCards") or []:
@@ -766,8 +803,8 @@ def sync_links(items, live, archived, targets, dry, allow_mass_unlink=False):
                     in_deck.add(name_of[dep])
             else:
                 actions.append("leave %s -> card %s: not a ticket or a waits: card, so not in bd" % (iid, dep))
-        for w in sorted(waits_of(issue)):  # a waits: card that is done frees the ticket
-            if w != OUTSIDE and w in targets and targets[w]["done"]:
+        for w in sorted(waits_of(issue)):  # a waits: card that is free frees the ticket
+            if w != OUTSIDE and w in targets and targets[w]["free"]:
                 plan.append(("free", iid, w, card["id"], targets[w]["id"]))
                 in_bd.discard(w)
                 in_deck.discard(w)
@@ -792,49 +829,60 @@ def sync_links(items, live, archived, targets, dry, allow_mass_unlink=False):
             if t not in in_bd and t not in in_deck and target_card(t) is not None:
                 new_state.pop(key, None)
 
-    removals = sum(1 for p in plan if p[0] in ("bd-remove", "deck-remove"))
-    agreed = max(len(state), 1)
-    if removals > max(UNLINK_LIMIT[0], UNLINK_LIMIT[1] * agreed) and not allow_mass_unlink:
-        err = ncctl.Fail("this run would remove %d of %d links; was the input filtered? Pass --allow-mass-unlink if the "
-                         "removals are real. No link was changed" % (removals, len(state)), 2)
+    removals = sum(1 for p in plan if p[0] in ("bd-remove", "deck-remove", "free"))
+    if removals > max(UNLINK_LIMIT[0], UNLINK_LIMIT[1] * judged) and not allow_mass_unlink:
+        err = ncctl.Fail("this run would remove %d of %d links (frees included); was the input filtered, or were many "
+                         "Desck or House cards archived at once? Pass --allow-mass-unlink if the removals are real. No link "
+                         "was changed" % (removals, judged), 2)
         return ["links", None, actions, counts, err], []
 
     ocs = "/ocs/v2.php/apps/deck/api/v1.0/cards/%d/dependentCards/%d"
+
+    def holds(resp, ct):
+        """Deck's answer shows the link: only then is it remembered as agreed."""
+        deps = ncctl.ocs_data(resp).get("dependentCards") if isinstance(resp, dict) else None
+        return isinstance(deps, list) and ct in [d.get("id") if isinstance(d, dict) else d for d in deps]
+
     for kind, iid, t, cw, ct in plan:
         label = t if t in by_id else "waits:" + t
-        if kind == "deck-add":
-            actions.append("set in Deck: %s waits for %s" % (iid, t))
-            counts["set in Deck"] += 1
-            if not dry:
-                ncctl.api("POST", ocs % (cw, ct))
-                new_state["%s|%s" % (iid, t)] = [cw, ct]
-        elif kind == "deck-remove":
-            actions.append("remove in Deck: %s no longer waits for %s (removed in bd)" % (iid, t))
-            counts["removed in Deck"] += 1
-            if not dry:
-                ncctl.api("DELETE", ocs % (cw, ct))
+        try:
+            if kind == "deck-add":
+                actions.append("set in Deck: %s waits for %s" % (iid, t))
+                counts["set in Deck"] += 1
+                if not dry:
+                    if holds(ncctl.api("POST", ocs % (cw, ct)), ct):
+                        new_state["%s|%s" % (iid, t)] = [cw, ct]
+                    else:
+                        actions.append("not remembered: Deck's answer does not show %s -> %s" % (iid, t))
+            elif kind == "deck-remove":
+                actions.append("remove in Deck: %s no longer waits for %s (removed in bd)" % (iid, t))
+                counts["removed in Deck"] += 1
+                if not dry:
+                    ncctl.api("DELETE", ocs % (cw, ct))
+                    new_state.pop("%s|%s" % (iid, t), None)
+            elif kind == "bd-add":
+                actions.append("to bd: %s waits for %s (set by hand in Deck)" % (iid, t))
+                counts["to bd add"] += 1
+                bd_lines.append("dep add %s %s" % (iid, t) if t in by_id else "label add %s %s" % (iid, label))
+            elif kind == "bd-remove":  # stays remembered until bd shows it gone, so a lost bd-apply line is sent again
+                actions.append("to bd: %s no longer waits for %s (removed by hand in Deck)" % (iid, t))
+                counts["to bd remove"] += 1
+                bd_lines.append("dep remove %s %s" % (iid, t) if t in by_id else "label remove %s %s" % (iid, label))
+            elif kind == "free":
+                actions.append("free %s: %s is done" % (iid, t))
+                counts["freed"] += 1
+                bd_lines.append("label remove %s %s" % (iid, label))
+                if not dry and ct in [d.get("id") if isinstance(d, dict) else d for d in card_of[iid].get("dependentCards") or []]:
+                    ncctl.api("DELETE", ocs % (cw, ct))
                 new_state.pop("%s|%s" % (iid, t), None)
-        elif kind == "bd-add":
-            actions.append("to bd: %s waits for %s (set by hand in Deck)" % (iid, t))
-            counts["to bd add"] += 1
-            bd_lines.append("dep add %s %s" % (iid, t) if t in by_id else "label add %s %s" % (iid, label))
-        elif kind == "bd-remove":  # stays remembered until bd shows it gone, so a lost bd-apply line is sent again
-            actions.append("to bd: %s no longer waits for %s (removed by hand in Deck)" % (iid, t))
-            counts["to bd remove"] += 1
-            bd_lines.append("dep remove %s %s" % (iid, t) if t in by_id else "label remove %s %s" % (iid, label))
-        elif kind == "free":
-            actions.append("free %s: %s is done" % (iid, t))
-            counts["freed"] += 1
-            bd_lines.append("label remove %s %s" % (iid, label))
-            card = next(c for c in [live[iid][0]] if c)
-            if not dry and ct in [d.get("id") if isinstance(d, dict) else d for d in card.get("dependentCards") or []]:
-                ncctl.api("DELETE", ocs % (cw, ct))
-            new_state.pop("%s|%s" % (iid, t), None)
+        except ncctl.Fail as e:  # one link that fails stops no other, and the state is still saved
+            counts["failed"] += 1
+            actions.append("failed: %s %s -> %s: %s" % (kind, iid, t, str(e)[:200]))
     for loop in cycles(items):
         counts["cycles"] += 1
         actions.append("cycle: %s" % " -> ".join(loop + loop[:1]))
     if not dry:
-        save_state(new_state)
+        save_state(new_state, {name for name, t in targets.items() if t["done"]})
     return ["links", None, actions, counts, None], bd_lines
 
 
@@ -882,8 +930,8 @@ def main(argv):
         if bid:
             print("board id %d" % bid)
     # For the caller on the machine that holds bd: one change per line, run as "bd <line>". Ids only, never text.
-    for line in bd_lines:
-        print("bd-apply: " + line)
+    for line in bd_lines:  # a dry run prints them under another name, so no caller runs them
+        print(("would bd-apply: " if dry else "bd-apply: ") + line)
     return code
 
 

@@ -50,8 +50,8 @@ class BlockingTest(unittest.TestCase):
         self.house = st.add_board("House", acl=[(1, "house")])
         self.h_todo = st.add_stack(self.house, "To do", 0)
         self.h_done = st.add_stack(self.house, "Done", 1)
-        self.h938 = st.add_card(self.h_todo, "Fix the printer", owner="ann")
-        self.it = st.add_board("IT", acl=[(0, "ann")])
+        self.h938 = st.add_card(self.h_todo, "Fix the printer", owner="user2")
+        self.it = st.add_board("IT", acl=[(0, "user2")])
         self.it_card = st.add_card(st.add_stack(self.it, "Inbox"), "Hand-made IT card")
 
     def tearDown(self):
@@ -82,6 +82,13 @@ class BlockingTest(unittest.TestCase):
     def state(self):
         with open(self.state_file) as f:
             return json.load(f)["links"]
+
+    def assertNoRemoval(self, out):
+        self.assertIn("removed in Deck 0", out)
+        self.assertIn("to bd remove 0", out)
+        self.assertNotIn("remove in Deck:", out)
+        self.assertNotIn("bd-apply: dep remove", out)
+        self.assertNotIn("bd-apply: label remove", out)
 
     def link_writes(self):
         return [(m, p) for m, p in self.st.writes() if "/dependentCards/" in p]
@@ -183,8 +190,9 @@ class BlockingTest(unittest.TestCase):
             out = self.ok(issues, "--dry-run")
             self.assertIn("starting empty, so this run only adds links", out)
             self.assertIn("would set in Deck: demo-a2 waits for demo-a1", out)  # set again, never removed in bd
-            self.assertEqual(self.bd(out), ["dep add demo-a3 demo-a1"])
-            self.assertNotIn("remove", " ".join(self.bd(out)))
+            self.assertEqual(self.bd(out), [])                                  # a dry run gives no line to run ...
+            self.assertIn("would bd-apply: dep add demo-a3 demo-a1", out)       # ... only what it would send
+            self.assertNoRemoval(out)
 
     def test_a_new_card_for_the_ticket_is_not_read_as_a_removal(self):
         issues = [issue("demo-a1", "seat:cio"), issue("demo-a2", "seat:cio", deps=["demo-a1"])]
@@ -241,12 +249,89 @@ class BlockingTest(unittest.TestCase):
         self.assertIn("waits for the boss", self.st.label_titles(a2["id"]))         # the host's config names the person
         self.untouched(self.desck)
         self.st.cards[self.d74]["stack"] = self.d_done                              # the decision is made
-        out = self.ok(issues)
+        out = self.ok(issues)                                                      # seen done once: may be a hand move
+        self.assertEqual(self.bd(out), [])
+        self.assertEqual(self.st.stack_title(a2["id"]), "Blocked")
+        self.st.cards[self.d74]["stack"] = self.d_open                              # page-board put it back: nothing lost
+        self.ok(issues)
+        self.st.cards[self.d74]["stack"] = self.d_done
+        self.ok(issues)
+        out = self.ok(issues)                                                      # done in two runs in a row: free
         self.assertEqual(self.bd(out), ["label remove demo-a2 waits:D-74"])
         self.assertEqual(self.deps("demo-a2"), [])
         self.assertEqual(self.st.stack_title(a2["id"]), "Ready")
         self.assertNotIn("waits for the boss", self.st.label_titles(a2["id"]))
         self.untouched(self.desck)
+
+    def test_an_archived_decision_frees_at_once(self):
+        issues = [issue("demo-a2", "seat:cio", "waits:D-74")]
+        self.ok(issues)
+        self.st.cards[self.d74]["archived"] = True
+        self.assertEqual(self.bd(self.ok(issues)), ["label remove demo-a2 waits:D-74"])
+
+    def test_many_frees_at_once_are_refused(self):
+        cards = [self.st.add_card(self.h_todo, "House card %d" % n) for n in range(6)]
+        issues = [issue("demo-w%d" % n, "seat:cio", "waits:House-%d" % c) for n, c in enumerate(cards)]
+        self.ok(issues)
+        for c in cards:
+            self.st.cards[c]["archived"] = True                                     # House archived in bulk
+        self.st.log.clear()
+        rc, out, err = self.run_cli(issues)
+        self.assertEqual(rc, 2)
+        self.assertIn("would remove 6 of 6 links (frees included)", err)
+        self.assertEqual(self.link_writes(), [])
+        self.assertEqual(self.bd(out), [])
+
+    def test_a_misspelt_waits_label_is_reported(self):
+        out = self.ok([issue("demo-a2", "seat:cio", "waits:d-74", "waits:Desck-74")])
+        self.assertIn("check demo-a2: waits:d-74 names no kind of card", out)
+        self.assertIn("check demo-a2: waits:Desck-74 names no kind of card", out)
+
+    def test_a_card_whose_links_deck_did_not_give_is_not_judged(self):
+        issues = [issue("demo-a1", "seat:cio"), issue("demo-a2", "seat:cio", deps=["demo-a1"])]
+        self.ok(issues)
+        a2 = self.card("demo-a2")["id"]
+        closed = [issues[0], dict(issues[1], status="closed", closed_at="2026-01-01T00:00:00Z")]
+        self.ok(closed)                                                            # archived; Deck keeps its link
+        self.assertTrue(self.st.cards[a2]["archived"])
+        self.assertEqual(self.st.cards[a2]["deps"], [self.card("demo-a1")["id"]])
+        self.st.log.clear()
+        out = self.ok(issues, "--dry-run")                                         # reopened: the listing has no links
+        self.assertIn("not judged 1", out)
+        self.assertNoRemoval(out)
+        out = self.ok(issues)                                                      # unarchived and read on its own
+        self.assertEqual(self.bd(out), [])
+        self.assertEqual(self.deps("demo-a2"), [self.card("demo-a1")["id"]])
+        self.assertIn("kept 1", out)
+
+    def test_a_link_deck_did_not_store_is_not_remembered(self):
+        issues = [issue("demo-a1", "seat:cio"), issue("demo-a2", "seat:cio", deps=["demo-a1"])]
+        self.st.links_not_stored = True
+        out = self.ok(issues)
+        self.assertIn("not remembered: Deck's answer does not show demo-a2 -> demo-a1", out)
+        self.assertEqual(self.state(), {})
+        out = self.ok(issues)                                                      # tried again, never read as removed
+        self.assertEqual(self.bd(out), [])
+        self.assertIn("set in Deck 1", out)
+
+    def test_a_failed_link_stops_no_other_and_the_state_is_saved(self):
+        issues = [issue("demo-a1", "seat:cio"), issue("demo-a2", "seat:cio", deps=["demo-a1"]),
+                  issue("demo-b1", "seat:cio"), issue("demo-b2", "seat:cio", deps=["demo-b1"])]
+        self.ok([dict(i, dependencies=[]) for i in issues])                         # cards first, no links
+        self.st.links_refused = {self.card("demo-a1")["id"]}
+        out = self.ok(issues)
+        self.assertIn("failed: deck-add demo-a2 -> demo-a1", out)
+        self.assertEqual(self.deps("demo-b2"), [self.card("demo-b1")["id"]])
+        self.assertEqual(list(self.state()), ["demo-b2|demo-b1"])
+
+    def test_the_waits_for_label_goes_when_the_blocker_closes(self):
+        self.ok([issue("demo-a1", "seat:cto"), issue("demo-a2", "seat:cio", deps=["demo-a1"])])
+        self.assertIn("waits for CTO", self.st.label_titles(self.card("demo-a2")["id"]))
+        self.ok([issue("demo-a1", "seat:cto", status="closed", closed_at="2026-12-23T00:00:00Z"),
+                 issue("demo-a2", "seat:cio", deps=["demo-a1"])])
+        self.assertNotIn("waits for CTO", self.st.label_titles(self.card("demo-a2")["id"]))
+        self.assertNotIn("blocks others", self.st.label_titles(self.card("demo-a1")["id"]))
+        self.assertEqual(self.st.stack_title(self.card("demo-a2")["id"]), "Ready")
 
     def test_waits_for_a_house_card_and_a_missing_one(self):
         issues = [issue("demo-a2", "seat:cio", "waits:House-%d" % self.h938), issue("demo-a3", "seat:cio", "waits:House-99999")]

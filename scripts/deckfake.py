@@ -6,7 +6,9 @@ It answers the calls these scripts make, the way Deck does where it matters:
   boards keeps the card id, and so its comments; labels go across by title, as CardService::update does);
 - reorder puts the card on the stack named in the URL;
 - comments live on the card id, newest first, at most 200 per page, in the OCS envelope;
-- comment search is the unified search provider search-deck-comment.
+- comment search is the unified search provider search-deck-comment;
+- the archived listing is not enriched: commentsCount 0 and dependentCards null, as StackService::findAllArchived;
+  a single card read (GET .../cards/ID) is enriched.
 Every request is logged as (method, path). Nothing here talks to a network but the local test server.
 """
 import json
@@ -27,6 +29,8 @@ class State:
         self.comments = {}    # card id -> [{"id", "message", "actorId", "creationDateTime"}]
         self.log = []
         self.update_without_labels = False
+        self.links_not_stored = False   # Deck answers a link POST without storing it
+        self.links_refused = set()      # card ids whose link calls get 403
         self.next = {"board": 4, "stack": 10, "card": 1000, "label": 100, "comment": 400}
 
     def new(self, kind):
@@ -91,6 +95,8 @@ class State:
             if s["board"] != bid:
                 continue
             cards = [self.card_json(c) for c in self.cards.values() if c["stack"] == sid and c["archived"] == archived]
+            if archived:  # as Deck 1.19.3: the archived listing is not enriched (no counts, no dependencies)
+                cards = [dict(c, commentsCount=0, dependentCards=None) for c in cards]
             if archived and not cards:
                 continue
             out.append({"id": sid, "title": s["title"], "boardId": bid, "order": s["order"], "cards": cards})
@@ -206,8 +212,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ocs({"message": "no card"}, 404)
             if st.cards[cid]["archived"]:
                 return self._ocs({"message": "Operation not allowed. This card is archived."}, 400)
+            if cid in st.links_refused or dep in st.links_refused:
+                return self._ocs({"message": "Permission denied"}, 403)
             deps = st.cards[cid].setdefault("deps", [])
-            if m == "POST" and dep not in deps:
+            if m == "POST" and st.links_not_stored:
+                pass
+            elif m == "POST" and dep not in deps:
                 deps.append(dep)
             elif m == "DELETE" and dep in deps:
                 deps.remove(dep)
