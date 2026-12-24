@@ -48,7 +48,7 @@ class State:
     def add_card(self, sid, title, description="", owner="agent", archived=False, cid=None):
         cid = cid or self.new("card")
         self.cards[cid] = {"id": cid, "title": title, "description": description, "stack": sid, "archived": archived,
-                           "order": 0, "owner": owner, "labels": [], "done": None}
+                           "order": 0, "owner": owner, "labels": [], "done": None, "deps": []}
         return cid
 
     def add_comment(self, cid, message, actor="agent"):
@@ -83,7 +83,7 @@ class State:
         return {"id": c["id"], "title": c["title"], "description": c["description"], "stackId": c["stack"], "archived": c["archived"],
                 "order": c["order"], "owner": {"uid": c["owner"]}, "duedate": None, "done": c["done"],
                 "labels": [{"id": l, "title": self.boards[bid]["labels"][l]} for l in c["labels"]],
-                "commentsCount": len(self.comments.get(c["id"], []))}
+                "commentsCount": len(self.comments.get(c["id"], [])), "dependentCards": list(c.get("deps", []))}
 
     def stacks_json(self, bid, archived):
         out = []
@@ -199,6 +199,19 @@ class Handler(BaseHTTPRequestHandler):
                         out.pop("labels")
                     return self._send(out)
             return self._send({"message": "not here"}, 404)
+        md = re.fullmatch(O + r"/cards/(\d+)/dependentCards/(\d+)", p)
+        if md:  # as CardService: edit right on the waiting card, which must not be archived; the other card must exist
+            cid, dep = int(md.group(1)), int(md.group(2))
+            if cid not in st.cards or dep not in st.cards:
+                return self._ocs({"message": "no card"}, 404)
+            if st.cards[cid]["archived"]:
+                return self._ocs({"message": "Operation not allowed. This card is archived."}, 400)
+            deps = st.cards[cid].setdefault("deps", [])
+            if m == "POST" and dep not in deps:
+                deps.append(dep)
+            elif m == "DELETE" and dep in deps:
+                deps.remove(dep)
+            return self._ocs(st.card_json(st.cards[cid]))
         mo = re.fullmatch(O + r"/cards/(\d+)/comments(?:/(\d+))?", p)
         if mo:
             cid = int(mo.group(1))

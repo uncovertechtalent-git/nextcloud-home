@@ -59,9 +59,17 @@ class BeadsBoardTest(unittest.TestCase):
 
     def setUp(self):
         deckfake.Handler.st = self.st = deckfake.State()
+        for f in self.files().values():
+            if os.path.exists(f):
+                os.remove(f)
+
+    def files(self):
+        """The mirror's link state and config, per test class in its temporary folder (never in the repository)."""
+        return {"NC_BEADS_STATE": os.path.join(self.tmp.name, "links.json"),
+                "NC_BEADS_CONFIG": os.path.join(self.tmp.name, "beads-board.json")}
 
     def run_cli(self, issues, *args):
-        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.port, NC_PASSWORD_FILE=self.pw)
+        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.port, NC_PASSWORD_FILE=self.pw, **self.files())
         p = subprocess.run([sys.executable, "-I", SCRIPT, "-", *args], input=json.dumps(issues).encode(),
                            capture_output=True, env=env, timeout=60)
         self.assertNotIn("Traceback", p.stderr.decode())
@@ -182,7 +190,7 @@ class BeadsBoardTest(unittest.TestCase):
         self.assertEqual(self.columns("CIO")["demo-a1"], "Ready")
         self.assertEqual(self.columns("Publisher")["demo-a2"], "Blocked")  # blocked by an issue on another board
         self.assertEqual([l.split(",")[0] for l in out.splitlines() if l.startswith("done:")],
-                         ["done: " + b for b in SEAT_BOARDS])
+                         ["done: " + b for b in SEAT_BOARDS] + ["done: links"])
 
     def test_publishing_board_is_renamed_with_its_cards(self):
         bid = self.st.add_board("Publishing", acl=[(1, "admin")])
@@ -384,7 +392,7 @@ class BeadsBoardTest(unittest.TestCase):
     # --- input and options ----------------------------------------------------------------------
 
     def test_bad_options_and_missing_file(self):
-        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.port, NC_PASSWORD_FILE=self.pw)
+        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.port, NC_PASSWORD_FILE=self.pw, **self.files())
         p = subprocess.run([sys.executable, "-I", SCRIPT, "-", "--done-days=soon"], input=b"[]", capture_output=True, env=env, timeout=30)
         self.assertEqual(p.returncode, 64)
         self.assertNotIn("Traceback", p.stderr.decode())
@@ -396,7 +404,7 @@ class BeadsBoardTest(unittest.TestCase):
         self.assertNotIn("Traceback", p.stderr.decode())
 
     def test_bad_input_exits_2(self):
-        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.port, NC_PASSWORD_FILE=self.pw)
+        env = dict(os.environ, NC_BASE="http://127.0.0.1:%d" % self.port, NC_PASSWORD_FILE=self.pw, **self.files())
         p = subprocess.run([sys.executable, "-I", SCRIPT, "-"], input=b"not json", capture_output=True, env=env, timeout=30)
         self.assertEqual(p.returncode, 2)
         self.assertIn("not JSON", p.stderr.decode())

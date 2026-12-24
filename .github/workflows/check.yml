@@ -44,7 +44,7 @@ jobs:
           systemd-analyze verify backup/nextcloud-backup.service backup/nextcloud-backup.timer \
             pihole-pair/pihole-sync.service pihole-pair/pihole-sync.timer
       - name: agent tool tests (ncctl, mail, deck tickets, boards, room, structure, house-ncctl)
-        run: python3 -m unittest scripts/test_ncctl.py scripts/test_house_board.py scripts/test_house_room.py scripts/test_house_structure.py scripts/test_beads_board.py scripts/test_page_board.py scripts/test_ncctl_mail.py scripts/test_ncctl_deck.py scripts/test_house_ncctl.py scripts/test_deck_redact_history.py
+        run: python3 -m unittest scripts/test_ncctl.py scripts/test_house_board.py scripts/test_house_room.py scripts/test_house_structure.py scripts/test_beads_board.py scripts/test_page_board.py scripts/test_ncctl_mail.py scripts/test_ncctl_deck.py scripts/test_house_ncctl.py scripts/test_deck_redact_history.py scripts/test_beads_blocking.py
       - name: pihole-pair tests
         run: python3 -m unittest pihole-pair/test_pihole_sync.py
       - name: lan-proxy builds, compose parses, Caddyfile and examples validate
